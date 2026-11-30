@@ -1,0 +1,29 @@
+{
+  "feature_columns": [
+    "num_transfers",
+    "num_unique_holders",
+    "num_unique_senders",
+    "holder_concentration",
+    "gini_coefficient",
+    "deployer_tx_count",
+    "avg_tx_value_eth",
+    "contract_age_days",
+    "mint_flag",
+    "pause_flag",
+    "lp_lock_status",
+    "liquidity_removal_velocity"
+  ],
+  "n_features": 12,
+  "missing_sentinel": -1.0,
+  "nan_replacement": null,
+  "trained_on_rows": 56,
+  "label_0": "legitimate token",
+  "label_1": "rug pull",
+  "metrics": {
+    "accuracy": 0.6429,
+    "precision": 0.7273,
+    "recall": 0.8,
+    "f1": 0.7619,
+    "pr_auc": 0.8215
+  }
+}

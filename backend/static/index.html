@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>RugShield AI — Early Rug Pull Detection (LightGBM)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <!-- Background Glow & Grid -->
+  <div class="bg-glow bg-glow-1"></div>
+  <div class="bg-glow bg-glow-2"></div>
+  <div class="bg-grid"></div>
+
+  <!-- Header / Navigation -->
+  <header class="app-header">
+    <div class="container header-container">
+      <div class="brand">
+        <div class="brand-icon">
+          <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+            <path d="M9 12l2 2 4-4"/>
+          </svg>
+        </div>
+        <div>
+          <div class="brand-title">RugShield AI</div>
+          <div class="brand-sub">Ethereum DeFi Token Rug-Pull Detection</div>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <div class="status-pill" id="dataModePill">
+          <span class="status-dot"></span>
+          <span id="dataModeLabel">Connecting...</span>
+        </div>
+        <div class="status-pill" id="modelStatusPill">
+          <span class="status-dot green"></span>
+          <span id="modelStatusLabel">Stage 1: LightGBM</span>
+        </div>
+        <a href="/docs" target="_blank" class="docs-link" title="Open FastAPI Interactive Docs">
+          <span>API Docs</span>
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6"/>
+            <polyline points="15 3 21 3 21 9"/>
+            <line x1="10" y1="14" x2="21" y2="3"/>
+          </svg>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main class="container main-content">
+    <!-- Milestone Roadmap Banner -->
+    <section class="roadmap-card">
+      <div class="roadmap-header">
+        <div class="roadmap-tag">PROJECT MILESTONE</div>
+        <h3>Hybrid GNN Rug Pull Detection Architecture</h3>
+      </div>
+      <div class="roadmap-steps">
+        <div class="roadmap-step active">
+          <div class="step-num">01</div>
+          <div class="step-content">
+            <div class="step-title">Tabular + LightGBM <span class="badge badge-active">Live Prototype</span></div>
+            <div class="step-desc">12 on-chain early features extracted within 6h window from Etherscan V2 API</div>
+          </div>
+        </div>
+        <div class="roadmap-step next">
+          <div class="step-num">02</div>
+          <div class="step-content">
+            <div class="step-title">Transaction Graph + GraphSAGE <span class="badge badge-next">Stage 2</span></div>
+            <div class="step-desc">Token interaction graph modeling & inductive graph neural embeddings</div>
+          </div>
+        </div>
+        <div class="roadmap-step future">
+          <div class="step-num">03</div>
+          <div class="step-content">
+            <div class="step-title">Multi-Modal Fusion Classifier <span class="badge badge-future">Stage 3</span></div>
+            <div class="step-desc">Joint decision boundary fusing structural graph context & tabular risk metrics</div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Analysis Input Section -->
+    <section class="analyzer-card">
+      <div class="card-title-row">
+        <h2>Inspect Token Contract</h2>
+        <span class="window-badge">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="12" cy="12" r="10"/>
+            <polyline points="12 6 12 12 16 14"/>
+          </svg>
+          6-Hour Early Detection Window
+        </span>
+      </div>
+      <p class="card-subtitle">
+        Enter an Ethereum ERC-20 token address. The system queries Etherscan V2, evaluates early transaction behavior, and calculates the rug-pull probability.
+      </p>
+
+      <form id="analyzeForm" class="input-form">
+        <div class="input-wrapper">
+          <span class="input-prefix">0x</span>
+          <input 
+            type="text" 
+            id="tokenAddressInput" 
+            placeholder="Enter Ethereum token address (e.g. 0x1f9840a85d5af5bf1d1762f925bdaddc4201f984)"
+            spellcheck="false"
+            autocomplete="off"
+            required
+          >
+          <button type="button" id="clearBtn" class="clear-btn" title="Clear input">&times;</button>
+        </div>
+        <button type="submit" id="submitBtn" class="btn btn-primary">
+          <span class="btn-text">Analyze Token Risk</span>
+          <span class="btn-spinner"></span>
+        </button>
+      </form>
+
+      <!-- Presets for fast demonstration -->
+      <div class="presets-row">
+        <span class="presets-label">Demo Quick-Select:</span>
+        <div class="presets-group">
+          <span class="group-label">Legitimate Tokens:</span>
+          <button type="button" class="preset-btn legit" data-address="0x1f9840a85d5af5bf1d1762f925bdaddc4201f984" data-name="UNI">
+            UNI (Uniswap)
+          </button>
+          <button type="button" class="preset-btn legit" data-address="0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48" data-name="USDC">
+            USDC (Circle)
+          </button>
+          <button type="button" class="preset-btn legit" data-address="0x514910771af9ca656af840dff83e8264ecf986ca" data-name="LINK">
+            LINK (Chainlink)
+          </button>
+        </div>
+        <div class="presets-group">
+          <span class="group-label">Historical Rug-Pulls:</span>
+          <button type="button" class="preset-btn rug" data-address="0xc3c51c071e5f1eca09575ac35e90956ae3b27311" data-name="SCAM-1">
+            0xc3c51c... (Scam)
+          </button>
+          <button type="button" class="preset-btn rug" data-address="0x05c9b6764a153faf4262d3885a845af694775953" data-name="SCAM-2">
+            0x05c9b6... (Scam)
+          </button>
+          <button type="button" class="preset-btn rug" data-address="0x820ba67398c3ea745eb8766fd3f444a92d4de316" data-name="SCAM-3">
+            0x820ba6... (Scam)
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Pipeline Progress (Shown during analysis) -->
+    <div id="pipelineProgress" class="pipeline-progress hidden">
+      <div class="progress-title">Executing Analysis Pipeline...</div>
+      <div class="pipeline-track">
+        <div class="track-step" id="pipeStep1">
+          <div class="step-indicator">1</div>
+          <div class="step-text">Querying Etherscan V2 On-Chain Events</div>
+        </div>
+        <div class="track-line"></div>
+        <div class="track-step" id="pipeStep2">
+          <div class="step-indicator">2</div>
+          <div class="step-text">Computing 12 Early-Window Features</div>
+        </div>
+        <div class="track-line"></div>
+        <div class="track-step" id="pipeStep3">
+          <div class="step-indicator">3</div>
+          <div class="step-text">LightGBM Binary Inference</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Error Banner -->
+    <div id="errorBanner" class="error-banner hidden">
+      <div class="error-icon">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+          <circle cx="12" cy="12" r="10"/>
+          <line x1="12" y1="8" x2="12" y2="12"/>
+          <line x1="12" y1="16" x2="12.01" y2="16"/>
+        </svg>
+      </div>
+      <div class="error-content">
+        <div class="error-title">Analysis Error</div>
+        <div class="error-message" id="errorMessage">Something went wrong.</div>
+      </div>
+    </div>
+
+    <!-- Results Section -->
+    <section id="resultsSection" class="results-section hidden">
+      <!-- Hero Assessment Card -->
+      <div class="result-hero-card" id="heroCard">
+        <div class="hero-left">
+          <div class="token-meta">
+            <span class="meta-label">ANALYZED CONTRACT</span>
+            <div class="meta-address-row">
+              <span class="meta-address mono" id="resultAddress">0x...</span>
+              <button type="button" class="icon-btn" id="copyAddressBtn" title="Copy Address">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>
+                  <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"/>
+                </svg>
+              </button>
+              <a id="etherscanLink" href="#" target="_blank" class="icon-btn" title="View on Etherscan">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M18 13v6a2 2 0 01-2 2H5a2 2 0 01-2-2V8a2 2 0 012-2h6"/>
+                  <polyline points="15 3 21 3 21 9"/>
+                  <line x1="10" y1="14" x2="21" y2="3"/>
+                </svg>
+              </a>
+            </div>
+            <div class="meta-tags">
+              <span class="tag" id="resultModeTag">REAL_BLOCKCHAIN</span>
+              <span class="tag">6-Hour Early Window</span>
+              <span class="tag" id="contractAgeTag">Age: --</span>
+            </div>
+          </div>
+          <div class="risk-explanation" id="riskExplanation">
+            Token exhibits safe holder distribution patterns with zero suspicious minting functions during the early window.
+          </div>
+        </div>
+
+        <div class="hero-right">
+          <div class="gauge-container">
+            <svg class="gauge-svg" viewBox="0 0 160 160">
+              <circle class="gauge-bg" cx="80" cy="80" r="68"></circle>
+              <circle class="gauge-fill" id="gaugeCircle" cx="80" cy="80" r="68"></circle>
+            </svg>
+            <div class="gauge-content">
+              <div class="gauge-value" id="gaugePercent">0%</div>
+              <div class="gauge-label">Rug-Pull Prob</div>
+            </div>
+          </div>
+          <div class="risk-badge" id="riskLevelBadge">LOW RISK</div>
+        </div>
+      </div>
+
+      <!-- Feature Metrics Grid -->
+      <div class="features-section">
+        <div class="section-title-row">
+          <h3>Extracted Token Features (12 Metrics)</h3>
+          <span class="section-note">Values computed over the initial 6 hours of token deployment</span>
+        </div>
+
+        <div class="features-grid">
+          <!-- Card 1: Holder Concentration -->
+          <div class="feature-card" data-feature="holder_concentration">
+            <div class="feature-header">
+              <span class="feature-name">Holder Concentration</span>
+              <span class="feature-pill" id="featConcentrationPill">--</span>
+            </div>
+            <div class="feature-value" id="featConcentration">--</div>
+            <div class="feature-desc">Share of supply held by top 10 holders. >80% indicates severe centralization.</div>
+          </div>
+
+          <!-- Card 2: Gini Coefficient -->
+          <div class="feature-card" data-feature="gini_coefficient">
+            <div class="feature-header">
+              <span class="feature-name">Gini Inequality</span>
+              <span class="feature-pill" id="featGiniPill">--</span>
+            </div>
+            <div class="feature-value" id="featGini">--</div>
+            <div class="feature-desc">Wealth distribution inequality (0 = equal, 1 = total monopoly).</div>
+          </div>
+
+          <!-- Card 3: Transfer Volume -->
+          <div class="feature-card" data-feature="num_transfers">
+            <div class="feature-header">
+              <span class="feature-name">Early Transfers</span>
+              <span class="feature-pill" id="featTransfersPill">--</span>
+            </div>
+            <div class="feature-value" id="featTransfers">--</div>
+            <div class="feature-desc">Total ERC-20 transfer transactions within the 6-hour window.</div>
+          </div>
+
+          <!-- Card 4: Unique Holders -->
+          <div class="feature-card" data-feature="num_unique_holders">
+            <div class="feature-header">
+              <span class="feature-name">Unique Holders</span>
+              <span class="feature-pill" id="featHoldersPill">--</span>
+            </div>
+            <div class="feature-value" id="featHolders">--</div>
+            <div class="feature-desc">Distinct recipient wallet addresses during initial launch.</div>
+          </div>
+
+          <!-- Card 5: Deployer Activity -->
+          <div class="feature-card" data-feature="deployer_tx_count">
+            <div class="feature-header">
+              <span class="feature-name">Deployer Tx Count</span>
+              <span class="feature-pill" id="featDeployerPill">--</span>
+            </div>
+            <div class="feature-value" id="featDeployer">--</div>
+            <div class="feature-desc">Total wallet history of contract creator. Fresh wallets carry higher risk.</div>
+          </div>
+
+          <!-- Card 6: Mint Function -->
+          <div class="feature-card" data-feature="mint_flag">
+            <div class="feature-header">
+              <span class="feature-name">Mint Capability</span>
+              <span class="feature-pill" id="featMintPill">--</span>
+            </div>
+            <div class="feature-value" id="featMint">--</div>
+            <div class="feature-desc">Whether contract ABI contains callable minting functions.</div>
+          </div>
+
+          <!-- Card 7: Pause Function -->
+          <div class="feature-card" data-feature="pause_flag">
+            <div class="feature-header">
+              <span class="feature-name">Pause Function</span>
+              <span class="feature-pill" id="featPausePill">--</span>
+            </div>
+            <div class="feature-value" id="featPause">--</div>
+            <div class="feature-desc">Flag indicating if transfers can be globally frozen by owner.</div>
+          </div>
+
+          <!-- Card 8: Contract Age -->
+          <div class="feature-card" data-feature="contract_age_days">
+            <div class="feature-header">
+              <span class="feature-name">Contract Age</span>
+              <span class="feature-pill" id="featAgePill">--</span>
+            </div>
+            <div class="feature-value" id="featAge">--</div>
+            <div class="feature-desc">Days elapsed since creation block timestamp on Ethereum.</div>
+          </div>
+
+          <!-- Card 9: Avg Transfer Value -->
+          <div class="feature-card" data-feature="avg_tx_value_eth">
+            <div class="feature-header">
+              <span class="feature-name">Avg Tx Value</span>
+              <span class="feature-pill" id="featAvgTxPill">--</span>
+            </div>
+            <div class="feature-value" id="featAvgTx">--</div>
+            <div class="feature-desc">Average ETH value transferred during contract interactions.</div>
+          </div>
+
+          <!-- Card 10: Unique Senders -->
+          <div class="feature-card" data-feature="num_unique_senders">
+            <div class="feature-header">
+              <span class="feature-name">Unique Senders</span>
+              <span class="feature-pill" id="featSendersPill">--</span>
+            </div>
+            <div class="feature-value" id="featSenders">--</div>
+            <div class="feature-desc">Distinct sending wallets during early transactions.</div>
+          </div>
+
+          <!-- Card 11: LP Lock Status -->
+          <div class="feature-card stub" data-feature="lp_lock_status">
+            <div class="feature-header">
+              <span class="feature-name">LP Lock Status</span>
+              <span class="feature-pill neutral">Stage 2</span>
+            </div>
+            <div class="feature-value" id="featLpLock">N/A</div>
+            <div class="feature-desc">DEX liquidity lock status (Unicrypt/TeamFinance). Integrated in Stage 2.</div>
+          </div>
+
+          <!-- Card 12: Liquidity Velocity -->
+          <div class="feature-card stub" data-feature="liquidity_removal_velocity">
+            <div class="feature-header">
+              <span class="feature-name">Liquidity Velocity</span>
+              <span class="feature-pill neutral">Stage 2</span>
+            </div>
+            <div class="feature-value" id="featLiquidityVelocity">N/A</div>
+            <div class="feature-desc">Rate of pool drain. Derived from Uniswap Subgraph in Stage 2.</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Model Performance & Technical Details -->
+      <div class="technical-row">
+        <div class="tech-card">
+          <h4>Model Performance Metrics (Test Set)</h4>
+          <div class="metrics-grid" id="metricsGrid">
+            <div class="metric-item">
+              <span class="m-label">Accuracy</span>
+              <span class="m-val" id="metricAccuracy">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="m-label">PR-AUC</span>
+              <span class="m-val" id="metricPrAuc">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="m-label">Precision</span>
+              <span class="m-val" id="metricPrecision">--</span>
+            </div>
+            <div class="metric-item">
+              <span class="m-label">Recall</span>
+              <span class="m-val" id="metricRecall">--</span>
+            </div>
+          </div>
+          <div class="tech-note">Model: LightGBM Gradient Boosted Trees (Imbalance-weighted scale_pos_weight)</div>
+        </div>
+
+        <div class="tech-card">
+          <h4>Decision Thresholds</h4>
+          <div class="thresholds-bar">
+            <div class="threshold-segment low">
+              <span>LOW RISK</span>
+              <span>&lt; 33%</span>
+            </div>
+            <div class="threshold-segment med">
+              <span>MEDIUM RISK</span>
+              <span>33% – 66%</span>
+            </div>
+            <div class="threshold-segment high">
+              <span>HIGH RISK</span>
+              <span>&gt; 66%</span>
+            </div>
+          </div>
+          <div class="tech-note">Configurable via <code class="mono">THRESHOLD_LOW</code> and <code class="mono">THRESHOLD_MEDIUM</code> env vars</div>
+        </div>
+      </div>
+
+      <!-- Raw JSON Details Accordion -->
+      <div class="json-accordion">
+        <button type="button" class="accordion-toggle" id="jsonToggle">
+          <span>Inspect Raw API Response</span>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polyline points="6 9 12 15 18 9"/>
+          </svg>
+        </button>
+        <div class="accordion-body hidden" id="jsonBody">
+          <pre><code class="mono" id="rawJsonCode">{}</code></pre>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="app-footer">
+    <div class="container footer-content">
+      <div>
+        <strong>Hybrid GNN-Based Early Rug Pull Detection</strong> — Academic Project Prototype
+      </div>
+      <div>
+        Stage 1: Tabular + LightGBM &bull; Ethereum Mainnet (Chain ID: 1)
+      </div>
+    </div>
+  </footer>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
