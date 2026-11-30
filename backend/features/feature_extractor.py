@@ -1,32 +1,27 @@
 """
-features/feature_extractor.py
-------------------------------
-Converts raw blockchain data (from Etherscan or mock) into the numerical
-feature vector that LightGBM consumes.
+backend/features/feature_extractor.py
 
-Early-detection window:
-  Only blockchain events within the first EARLY_HOURS hours of a token's
-  life are used. This is the configurable N from the project spec.
-  Default: 6 hours.
+Feature extraction for the early-life Ethereum rug-pull detector.
 
-Feature schema is saved to models/feature_schema.json so that inference
-always uses the exact same features and column order as training.
+All training and inference features are derived from the same first-N-hours
+observation window after contract deployment.
 
-Features that CANNOT be computed from available data are set to -1.0
-(missing sentinel). LightGBM handles missing values natively, but we fill
-them explicitly so the schema is always complete.
-
-Unavailable features (requires TheGraph / DEX data):
-  - lp_lock_status
-  - liquidity_removal_velocity
+Feature policy:
+- Holder concentration/Gini are reconstructed from net ERC-20 balances using
+  Transfer events (incoming minus outgoing), not recipient transfer volume.
+- Missing/unverifiable values use -1.0 and are converted to NaN by the trainer.
+- contract_age_days, avg_tx_value_eth and lp_lock_percentage are deliberately
+  excluded from the model schema for this version:
+    * fixed six-hour age is not discriminative;
+    * native ETH transaction value is not an ERC-20 transfer measure;
+    * no verified LP locker discovery adapter is currently connected.
 """
+
+from __future__ import annotations
 
 import math
 from typing import Optional
 
-# ---------------------------------------------------------------------------
-# Feature schema — single source of truth for column order
-# ---------------------------------------------------------------------------
 
 FEATURE_COLUMNS: list[str] = [
     "num_transfers",
@@ -35,47 +30,204 @@ FEATURE_COLUMNS: list[str] = [
     "holder_concentration",
     "gini_coefficient",
     "deployer_tx_count",
-    "avg_tx_value_eth",
-    "contract_age_days",
     "mint_flag",
     "pause_flag",
-    # Future features — set to -1 until DEX/TheGraph data is available
-    "lp_lock_status",
+    "dex_pair_found",
+    "liquidity_removed_ratio",
     "liquidity_removal_velocity",
 ]
 
-MISSING_SENTINEL = -1.0          # value used when a feature cannot be computed
-EARLY_HOURS_DEFAULT = 6.0        # configurable early-detection window
+MISSING_SENTINEL = -1.0
+EARLY_HOURS_DEFAULT = 6.0
+ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 
 
-# ---------------------------------------------------------------------------
-# Gini coefficient helper
-# ---------------------------------------------------------------------------
+def _safe_float(value, default=None):
+    try:
+        result = float(value)
+        return result if math.isfinite(result) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
 
-def _gini(values: list[float]) -> float:
+
+def _safe_timestamp(value):
+    try:
+        if value is None:
+            return None
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _valid_address(value: str) -> bool:
+    if not isinstance(value, str):
+        return False
+    value = value.lower()
+    return (
+        len(value) == 42
+        and value.startswith("0x")
+        and all(ch in "0123456789abcdef" for ch in value[2:])
+    )
+
+
+def _normalise_address(value) -> str:
+    if not isinstance(value, str):
+        return ""
+    value = value.strip().lower()
+    return value if _valid_address(value) else ""
+
+
+def _event_identity(tx: dict) -> tuple:
+    """Stable-ish identity to prevent duplicated API pages inflating counts."""
+    tx_hash = str(tx.get("hash") or tx.get("transactionHash") or "").lower()
+    log_index = str(tx.get("logIndex") or tx.get("transactionIndex") or "")
+    if tx_hash and log_index:
+        return tx_hash, log_index
+    return (
+        tx_hash,
+        str(tx.get("blockNumber") or ""),
+        str(tx.get("from") or "").lower(),
+        str(tx.get("to") or "").lower(),
+        str(tx.get("value") or ""),
+    )
+
+
+def _deduplicate_transfers(transfers: list[dict]) -> list[dict]:
+    seen = set()
+    unique = []
+    for tx in transfers:
+        if not isinstance(tx, dict):
+            continue
+        key = _event_identity(tx)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(tx)
+    return unique
+
+
+def _gini_nonnegative(values: list[int]) -> float:
     """
-    Compute the Gini coefficient of a list of positive values.
-    Returns 0.0 for empty or all-zero lists.
-
-    Gini = 0 → perfect equality, Gini = 1 → perfect inequality.
-    High Gini in token transfers → supply concentrated in few wallets → red flag.
+    Gini coefficient for non-negative integer balances.
+    Zero balances are omitted because holders are wallets with positive
+    balances at the end of the observation window.
     """
-    if not values or sum(values) == 0:
-        return 0.0
-    arr = sorted(values)
-    n = len(arr)
+    arr = sorted(int(v) for v in values if v > 0)
+    if not arr:
+        return MISSING_SENTINEL
     total = sum(arr)
-    cumulative = 0.0
-    weighted_sum = 0.0
-    for i, v in enumerate(arr):
-        cumulative += v
-        weighted_sum += (2 * (i + 1) - n - 1) * v
-    return weighted_sum / (n * total)
+    n = len(arr)
+    if total <= 0 or n == 0:
+        return MISSING_SENTINEL
+    weighted = sum((2 * (i + 1) - n - 1) * value
+                   for i, value in enumerate(arr))
+    return float(weighted / (n * total))
 
 
-# ---------------------------------------------------------------------------
-# Feature extraction from real Etherscan data
-# ---------------------------------------------------------------------------
+def reconstruct_net_token_balances(
+    transfers: list[dict],
+    deployment_timestamp: int,
+    analysis_timestamp: int,
+) -> dict:
+    """
+    Reconstruct net wallet balances from ERC-20 Transfer events in the
+    observation window.
+
+    Etherscan tokentx `value` is the raw integer token amount. All balances
+    belong to the same token, so token decimals cancel in concentration/Gini
+    ratios and need not be applied.
+
+    If a wallet's reconstructed balance becomes negative, the transfer
+    history is treated as incomplete/unreliable and concentration/Gini are
+    marked unavailable rather than silently clipping the balance.
+    """
+    balances: dict[str, int] = {}
+    senders: set[str] = set()
+    valid_events = []
+    malformed_events = 0
+
+    for tx in _deduplicate_transfers(transfers if isinstance(transfers, list) else []):
+        ts = _safe_timestamp(tx.get("timeStamp"))
+        if ts is None or ts < deployment_timestamp or ts > analysis_timestamp:
+            continue
+
+        sender = _normalise_address(tx.get("from"))
+        recipient = _normalise_address(tx.get("to"))
+
+        try:
+            amount = int(str(tx.get("value", "0")), 10)
+        except (TypeError, ValueError, OverflowError):
+            malformed_events += 1
+            continue
+
+        if amount < 0:
+            malformed_events += 1
+            continue
+
+        # A zero-value Transfer is still an event, but changes no balance.
+        if sender and sender != ZERO_ADDRESS:
+            balances[sender] = balances.get(sender, 0) - amount
+            senders.add(sender)
+
+        if recipient and recipient != ZERO_ADDRESS:
+            balances[recipient] = balances.get(recipient, 0) + amount
+
+        valid_events.append(tx)
+
+    negative_wallets = [wallet for wallet, balance in balances.items() if balance < 0]
+    positive_balances = [balance for balance in balances.values() if balance > 0]
+
+    result = {
+        "num_transfers": len(valid_events),
+        "num_unique_senders": len(senders),
+        "num_unique_holders": len(positive_balances),
+        "holder_concentration": MISSING_SENTINEL,
+        "gini_coefficient": MISSING_SENTINEL,
+        "holder_balance_status": "ok",
+        "holder_balance_negative_wallets": len(negative_wallets),
+        "malformed_transfer_events": malformed_events,
+    }
+
+    if malformed_events:
+        result["holder_balance_status"] = "malformed_transfer_values"
+
+    if negative_wallets:
+        result["holder_balance_status"] = "negative_balance_detected"
+        return result
+
+    total_balance = sum(positive_balances)
+    if total_balance <= 0 or not positive_balances:
+        result["holder_balance_status"] = "no_positive_balances"
+        return result
+
+    result["holder_concentration"] = float(
+        max(positive_balances) / total_balance
+    )
+    result["gini_coefficient"] = _gini_nonnegative(positive_balances)
+    return result
+
+
+def calculate_liquidity_features(dex_metrics: Optional[dict]) -> dict:
+    """Normalize DEX feature values while preserving unavailable sentinels."""
+    result = {
+        "dex_pair_found": MISSING_SENTINEL,
+        "liquidity_removed_ratio": MISSING_SENTINEL,
+        "liquidity_removal_velocity": MISSING_SENTINEL,
+    }
+    if not isinstance(dex_metrics, dict):
+        return result
+
+    pair_found = _safe_float(dex_metrics.get("dex_pair_found"))
+    if pair_found in (0.0, 1.0):
+        result["dex_pair_found"] = pair_found
+
+    for key in ("liquidity_removed_ratio", "liquidity_removal_velocity"):
+        value = _safe_float(dex_metrics.get(key))
+        if value is not None and value >= 0:
+            result[key] = value
+
+    return result
+
 
 def extract_features_from_etherscan(
     token_address: str,
@@ -85,142 +237,121 @@ def extract_features_from_etherscan(
     deployer_transactions: list[dict],
     contract_abi: Optional[list],
     early_hours: float = EARLY_HOURS_DEFAULT,
+    deployment_timestamp: Optional[int] = None,
+    analysis_timestamp: Optional[int] = None,
+    lp_lock_records: Optional[list[dict]] = None,
+    total_lp_supply: Optional[int] = None,
+    dex_metrics: Optional[dict] = None,
 ) -> dict:
     """
-    Extract numerical features from real Etherscan API results.
-
-    Parameters
-    ----------
-    token_address       : contract address (for reference)
-    token_transfers     : list of ERC-20 transfer dicts from Etherscan tokentx
-    normal_transactions : normal txs for the contract address (txlist)
-    contract_creation   : contract creation info dict from Etherscan
-    deployer_transactions: normal txs for the deployer wallet
-    contract_abi        : parsed ABI list (may be None if unverified)
-    early_hours         : only use events within this many hours of creation
-
-    Returns
-    -------
-    dict of feature_name → float, matching FEATURE_COLUMNS order.
-    Includes metadata keys: address, data_mode, early_hours.
+    Extract model features for the same first-N-hours window in training and
+    inference. deployment_timestamp must be obtained from the creation tx's
+    containing block. analysis_timestamp should be the actual cutoff block
+    timestamp returned by Etherscan.
     """
-    features: dict = {col: MISSING_SENTINEL for col in FEATURE_COLUMNS}
-    features["address"]    = token_address
-    features["data_mode"]  = "REAL_BLOCKCHAIN"
-    features["early_hours"] = early_hours
+    if not _valid_address(token_address):
+        raise ValueError(f"Invalid Ethereum contract address: {token_address}")
+    if early_hours <= 0:
+        raise ValueError("early_hours must be greater than zero")
+    if deployment_timestamp is None:
+        raise ValueError("Verified deployment_timestamp is required")
 
-    # ---- Determine creation timestamp ----
-    creation_ts: Optional[int] = None
-    if contract_creation:
-        # Try to get timestamp from normal txs (first tx = creation)
-        pass  # fallback below
+    deployment_timestamp = _safe_timestamp(deployment_timestamp)
+    if deployment_timestamp is None:
+        raise ValueError("Invalid deployment timestamp")
 
-    if token_transfers:
-        creation_ts = int(token_transfers[0].get("timeStamp", 0))
-    elif normal_transactions:
-        creation_ts = int(normal_transactions[0].get("timeStamp", 0))
+    intended_cutoff = deployment_timestamp + int(early_hours * 3600)
+    if analysis_timestamp is None:
+        analysis_timestamp = intended_cutoff
+    analysis_timestamp = _safe_timestamp(analysis_timestamp)
+    if analysis_timestamp is None or analysis_timestamp < deployment_timestamp:
+        raise ValueError("Invalid analysis timestamp")
 
-    # ---- Filter to early-detection window ----
-    cutoff_ts = (creation_ts + int(early_hours * 3600)) if creation_ts else None
+    effective_cutoff = min(intended_cutoff, analysis_timestamp)
 
-    def _in_window(tx: dict) -> bool:
-        if cutoff_ts is None:
-            return True
-        return int(tx.get("timeStamp", 0)) <= cutoff_ts
+    def in_window(tx: dict) -> bool:
+        ts = _safe_timestamp(tx.get("timeStamp"))
+        return ts is not None and deployment_timestamp <= ts <= effective_cutoff
 
-    early_transfers = [t for t in token_transfers if _in_window(t)]
-    early_txs       = [t for t in normal_transactions if _in_window(t)]
+    early_transfers = [
+        tx for tx in (token_transfers or [])
+        if isinstance(tx, dict) and in_window(tx)
+    ]
+    balances = reconstruct_net_token_balances(
+        early_transfers,
+        deployment_timestamp,
+        effective_cutoff,
+    )
 
-    # ---- num_transfers ----
-    features["num_transfers"] = float(len(early_transfers))
+    early_deployer_txs = [
+        tx for tx in (deployer_transactions or [])
+        if isinstance(tx, dict) and in_window(tx)
+    ]
 
-    # ---- num_unique_holders / senders ----
-    holders = set(t.get("to", "").lower() for t in early_transfers if t.get("to"))
-    senders = set(t.get("from", "").lower() for t in early_transfers if t.get("from"))
-    features["num_unique_holders"] = float(len(holders))
-    features["num_unique_senders"] = float(len(senders))
+    features = {column: MISSING_SENTINEL for column in FEATURE_COLUMNS}
+    features.update({
+        "address": token_address.lower(),
+        "data_mode": "REAL_BLOCKCHAIN",
+        "early_hours": float(early_hours),
+        "observation_hours_actual": round(
+            (effective_cutoff - deployment_timestamp) / 3600.0, 4
+        ),
+        "holder_balance_status": balances["holder_balance_status"],
+        "holder_balance_negative_wallets": balances["holder_balance_negative_wallets"],
+        "malformed_transfer_events": balances["malformed_transfer_events"],
+        "analysis_timestamp": effective_cutoff,
+        "deployment_timestamp": deployment_timestamp,
+    })
 
-    # ---- holder_concentration (top holder share of total value transferred) ----
-    holder_totals: dict[str, float] = {}
-    total_value = 0.0
-    for t in early_transfers:
-        addr = t.get("to", "").lower()
-        val = float(t.get("value", 0)) / 1e18   # convert from wei
-        if addr:
-            holder_totals[addr] = holder_totals.get(addr, 0.0) + val
-            total_value += val
+    features["num_transfers"] = float(balances["num_transfers"])
+    features["num_unique_holders"] = float(balances["num_unique_holders"])
+    features["num_unique_senders"] = float(balances["num_unique_senders"])
+    features["holder_concentration"] = float(balances["holder_concentration"])
+    features["gini_coefficient"] = float(balances["gini_coefficient"])
+    features["deployer_tx_count"] = float(len(early_deployer_txs))
 
-    if total_value > 0 and holder_totals:
-        top_val = max(holder_totals.values())
-        features["holder_concentration"] = round(top_val / total_value, 6)
-    else:
-        features["holder_concentration"] = MISSING_SENTINEL
-
-    # ---- gini_coefficient ----
-    if holder_totals:
-        features["gini_coefficient"] = round(_gini(list(holder_totals.values())), 6)
-
-    # ---- contract_age_days (at time of first transfer, relative to now) ----
-    if creation_ts:
-        import time
-        age_seconds = time.time() - creation_ts
-        features["contract_age_days"] = round(age_seconds / 86400, 2)
-
-    # ---- avg_tx_value_eth (normal transactions in early window) ----
-    if early_txs:
-        vals = [float(t.get("value", 0)) / 1e18 for t in early_txs]
-        features["avg_tx_value_eth"] = round(sum(vals) / len(vals), 6)
-
-    # ---- deployer_tx_count ----
-    features["deployer_tx_count"] = float(len(deployer_transactions))
-
-    # ---- mint_flag / pause_flag (from ABI function names) ----
-    if contract_abi:
+    # An unavailable ABI is not interpreted as "no mint/pause function".
+    if isinstance(contract_abi, list):
         function_names = {
-            item.get("name", "").lower()
+            str(item.get("name", "")).lower()
             for item in contract_abi
-            if item.get("type") == "function"
+            if isinstance(item, dict)
+            and item.get("type") == "function"
+            and item.get("name")
         }
-        features["mint_flag"]  = 1.0 if any("mint" in n for n in function_names) else 0.0
-        features["pause_flag"] = 1.0 if any("pause" in n for n in function_names) else 0.0
-    else:
-        # ABI not verified — mark as unknown (use 0; can't confirm presence)
-        features["mint_flag"]  = 0.0
-        features["pause_flag"] = 0.0
+        features["mint_flag"] = float(any("mint" in name for name in function_names))
+        features["pause_flag"] = float(any("pause" in name for name in function_names))
 
-    # lp_lock_status and liquidity_removal_velocity remain -1 (DEX data needed)
+    features.update(calculate_liquidity_features(dex_metrics))
+
+    # Keep all model fields numeric and finite.
+    for column in FEATURE_COLUMNS:
+        value = _safe_float(features.get(column))
+        features[column] = float(value) if value is not None else MISSING_SENTINEL
 
     return features
 
-
-# ---------------------------------------------------------------------------
-# Feature extraction from mock data
-# ---------------------------------------------------------------------------
 
 def extract_features_from_mock(mock_data: dict) -> dict:
-    """
-    Pass-through: mock data already has feature-ready values.
-    Ensures the returned dict has all FEATURE_COLUMNS keys.
-    """
-    features: dict = {col: MISSING_SENTINEL for col in FEATURE_COLUMNS}
-    features["address"]    = mock_data.get("address", "")
-    features["data_mode"]  = "MOCK"
-    features["early_hours"] = mock_data.get("early_hours", EARLY_HOURS_DEFAULT)
-
-    for col in FEATURE_COLUMNS:
-        if col in mock_data:
-            features[col] = float(mock_data[col])
-
+    """Mock-mode adapter; preserves the current schema."""
+    features = {column: MISSING_SENTINEL for column in FEATURE_COLUMNS}
+    features.update({
+        "address": mock_data.get("address", ""),
+        "data_mode": "MOCK",
+        "early_hours": float(mock_data.get("early_hours", EARLY_HOURS_DEFAULT)),
+        "holder_balance_status": "mock",
+    })
+    for column in FEATURE_COLUMNS:
+        value = _safe_float(mock_data.get(column))
+        if value is not None:
+            features[column] = value
     return features
 
 
-# ---------------------------------------------------------------------------
-# Unified entry point
-# ---------------------------------------------------------------------------
-
 def build_feature_vector(features: dict) -> list[float]:
-    """
-    Convert a feature dict → list of floats in FEATURE_COLUMNS order.
-    This is what LightGBM receives.
-    """
-    return [float(features.get(col, MISSING_SENTINEL)) for col in FEATURE_COLUMNS]
+    """Build a model vector in the exact FEATURE_COLUMNS order."""
+    vector = []
+    for column in FEATURE_COLUMNS:
+        value = _safe_float(features.get(column))
+        vector.append(float(value) if value is not None else MISSING_SENTINEL)
+    return vector

@@ -1,0 +1,17 @@
+# .env — environment variables for the rug-pull detection backend
+# Copy this file to .env and fill in your actual values.
+# NEVER commit your actual .env with real API keys.
+
+# Etherscan API key (get one free at https://etherscan.io/apis)
+# If not set, the system will use MOCK data mode.
+ETHERSCAN_API_KEY=4TMTKKETGY1YGEE6NJNMIZPNMDT376K6GA
+# Early-detection window in hours (default: 6)
+EARLY_HOURS=6.0
+
+# Risk classification thresholds
+THRESHOLD_LOW=0.33
+THRESHOLD_MEDIUM=0.66
+
+# Chain to use for training data extraction (ETH or BSC)
+# Note: BSC tokens require BscScan API key instead of Etherscan
+CHAIN_FILTER=ETH

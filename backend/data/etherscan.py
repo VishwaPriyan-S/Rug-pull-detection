@@ -1,195 +1,447 @@
 """
-data/etherscan.py
------------------
-Etherscan API wrapper for the rug-pull detection project.
+backend/data/etherscan.py
 
-DATA MODE:
-  REAL_BLOCKCHAIN  — when ETHERSCAN_API_KEY is set in environment
-  MOCK             — when no API key is present (deterministic fake data)
+Etherscan API V2 wrapper for Ethereum mainnet.
 
-Only fetches data relevant to a single token contract. Does NOT download
-the entire Ethereum blockchain.
+Includes:
+- ERC-20 transfer pagination
+- Normal transaction pagination
+- Contract creation lookup
+- Deployment transaction/block timestamp lookup
+- Block lookup by number and timestamp
+- Event log pagination
+- Historical eth_call
+
+This module does not download the full Ethereum blockchain. Callers should
+supply the narrow block range they need (for this project: the first six
+hours after deployment).
 """
 
+from __future__ import annotations
+
+import json
 import os
 import time
-import requests
-from typing import Optional
 from pathlib import Path
+from typing import Optional
+
+import requests
 from dotenv import load_dotenv
 
-_env_file = Path(__file__).resolve().parent.parent / ".env"
-if _env_file.exists():
-    load_dotenv(dotenv_path=_env_file)
+
+_ENV_FILE = Path(__file__).resolve().parent.parent / ".env"
+if _ENV_FILE.exists():
+    load_dotenv(dotenv_path=_ENV_FILE)
 else:
     load_dotenv()
 
-# ---------------------------------------------------------------------------
-# Configuration
-# ---------------------------------------------------------------------------
-
 ETHERSCAN_BASE_URL = "https://api.etherscan.io/v2/api"
-REQUEST_DELAY_SECONDS = 0.25          # stay within free-tier rate limit (5 req/s)
-MAX_RECORDS_PER_CALL = 10_000         # Etherscan page cap
+CHAIN_ID = "1"                         # Ethereum mainnet
+REQUEST_DELAY_SECONDS = 0.25
+ACCOUNT_PAGE_SIZE = 1_000
+LOG_PAGE_SIZE = 1_000
+DEFAULT_MAX_PAGES = 100
 
 
 def _get_api_key() -> Optional[str]:
-    """Return the Etherscan API key from the environment, or None."""
     return os.environ.get("ETHERSCAN_API_KEY") or None
 
 
-def _call(params: dict) -> dict:
-    """
-    Make one Etherscan API call using the V2 endpoint.
+def data_mode() -> str:
+    return "REAL_BLOCKCHAIN" if _get_api_key() else "MOCK"
 
-    Raises ValueError on fatal API-level errors (e.g. invalid key, persistent rate limit).
-    Returns empty structures when no data is found for the given address/query.
+
+def _call(params: dict, retries: int = 3) -> dict:
+    """
+    Execute one Etherscan V2 request.
+
+    The caller's dictionary is copied so adding apikey/chainid does not mutate
+    a dictionary that may be reused for another page.
     """
     api_key = _get_api_key()
-    if api_key:
-        params["apikey"] = api_key
+    if not api_key:
+        raise ValueError(
+            "ETHERSCAN_API_KEY is not configured. "
+            "Set it in backend/.env before requesting real blockchain data."
+        )
 
-    # Etherscan V2 requires chainid (1 for Ethereum Mainnet)
-    params.setdefault("chainid", "1")
+    request_params = dict(params)
+    request_params["apikey"] = api_key
+    request_params.setdefault("chainid", CHAIN_ID)
 
-    for attempt in range(3):
+    last_error = None
+
+    for attempt in range(max(1, retries)):
         time.sleep(REQUEST_DELAY_SECONDS)
+
         try:
-            response = requests.get(ETHERSCAN_BASE_URL, params=params, timeout=20)
+            response = requests.get(
+                ETHERSCAN_BASE_URL,
+                params=request_params,
+                timeout=30,
+            )
             response.raise_for_status()
             data = response.json()
         except requests.RequestException as exc:
-            raise ValueError(f"Etherscan HTTP error: {exc}") from exc
+            last_error = f"Etherscan HTTP/network error: {exc}"
+            if attempt + 1 < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            raise ValueError(last_error) from exc
+        except ValueError as exc:
+            # Includes invalid JSON responses.
+            last_error = f"Invalid Etherscan response: {exc}"
+            if attempt + 1 < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
+            raise ValueError(last_error) from exc
 
         status = str(data.get("status", "1"))
         message = str(data.get("message", ""))
         result = data.get("result")
-        result_str = str(result) if result is not None else ""
+        result_text = str(result) if result is not None else ""
+        combined = f"{message} {result_text}".lower()
 
         if status == "0":
-            # Check for rate limiting
-            if "rate limit" in result_str.lower() or "rate limit" in message.lower():
-                if attempt < 2:
+            rate_limited = (
+                "rate limit" in combined
+                or "max rate limit" in combined
+                or "too many requests" in combined
+            )
+            if rate_limited:
+                if attempt + 1 < retries:
                     time.sleep(1.5 * (attempt + 1))
                     continue
-                raise ValueError("Etherscan API rate limit reached. Please wait or retry.")
+                raise ValueError(
+                    "Etherscan rate limit reached. Wait before retrying."
+                )
 
-            # Empty data responses are normal for unverified contracts or tokens with no txs
-            empty_indicators = (
+            empty_phrases = (
                 "no data found",
                 "no records found",
                 "no transactions found",
+                "no records",
+                "no transactions",
                 "resource does not exist",
                 "contract source code not verified",
             )
-            msg_lower = message.lower()
-            res_lower = result_str.lower()
+            if any(phrase in combined for phrase in empty_phrases):
+                return {
+                    "status": "1",
+                    "message": "OK",
+                    "result": [] if isinstance(result, list) or result is None else "",
+                }
 
-            if any(ind in msg_lower or ind in res_lower for ind in empty_indicators) or result is None:
-                return {"status": "1", "message": "OK", "result": [] if isinstance(result, list) or result is None else ""}
+            raise ValueError(
+                f"Etherscan API error: {message} — {result_text}"
+            )
 
-            raise ValueError(f"Etherscan API error: {message} — {result_str}")
+        # Proxy calls may return an error object inside result while status=1.
+        if isinstance(result, dict) and result.get("error"):
+            err = result["error"]
+            raise ValueError(f"Etherscan proxy error: {err}")
 
         return data
 
-    return {"status": "1", "message": "OK", "result": []}
+    raise ValueError(last_error or "Etherscan request failed")
 
 
-# ---------------------------------------------------------------------------
-# Public API functions
-# ---------------------------------------------------------------------------
+def _row_identity(row: dict) -> tuple:
+    tx_hash = str(row.get("hash") or row.get("transactionHash") or "").lower()
+    log_index = str(row.get("logIndex") or "")
+    if tx_hash and log_index:
+        return tx_hash, log_index
+    if tx_hash:
+        return (tx_hash,)
+    return tuple(sorted((str(k), str(v)) for k, v in row.items()))
 
-def get_token_transfers(token_address: str, start_block: int = 0) -> list[dict]:
+
+def _paginate_list_action(
+    base_params: dict,
+    page_size: int,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> list[dict]:
     """
-    Fetch ERC-20 Transfer events for a given token address.
-    Returns a list of transfer dicts (Etherscan tokentx format).
-
-    REAL_BLOCKCHAIN data: returns actual on-chain transfer records.
+    Retrieve pages using a 1,000-row page size, which is compatible with
+    common Etherscan plan limits. If a page is full, continue to the next page.
+    Duplicate records are removed. If an API repeats a full page, stop with
+    an explicit error rather than silently treating the data as complete.
     """
+    if page_size <= 0:
+        raise ValueError("page_size must be positive")
+
+    all_rows: list[dict] = []
+    seen = set()
+
+    for page in range(1, max_pages + 1):
+        params = dict(base_params)
+        params["page"] = page
+        params["offset"] = page_size
+        response = _call(params)
+        rows = response.get("result", [])
+
+        if not isinstance(rows, list):
+            if not rows:
+                break
+            raise ValueError(
+                f"Expected a list from Etherscan, received {type(rows).__name__}"
+            )
+        if not rows:
+            break
+
+        new_rows = []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            key = _row_identity(row)
+            if key not in seen:
+                seen.add(key)
+                new_rows.append(row)
+
+        if not new_rows and len(rows) >= page_size:
+            raise ValueError(
+                "Etherscan returned a repeated full page during pagination. "
+                "The result may be capped or page parameters may be ignored."
+            )
+
+        all_rows.extend(new_rows)
+
+        if len(rows) < page_size:
+            break
+    else:
+        raise ValueError(
+            f"Pagination reached {max_pages} pages. Narrow the block range "
+            "or increase the safety limit; data may be incomplete."
+        )
+
+    return all_rows
+
+
+def get_token_transfers(
+    token_address: str,
+    start_block: int = 0,
+    end_block: int = 99_999_999,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> list[dict]:
+    """Fetch ERC-20 Transfer records in ascending block order."""
+    if not token_address or not token_address.startswith("0x"):
+        raise ValueError("A valid token contract address is required")
+
     params = {
         "module": "account",
         "action": "tokentx",
         "contractaddress": token_address,
-        "startblock": start_block,
-        "endblock": 99_999_999,
+        "startblock": int(start_block),
+        "endblock": int(end_block),
         "sort": "asc",
-        "offset": MAX_RECORDS_PER_CALL,
-        "page": 1,
     }
-    data = _call(params)
-    res = data.get("result", [])
-    return res if isinstance(res, list) else []
+    return _paginate_list_action(
+        params,
+        page_size=ACCOUNT_PAGE_SIZE,
+        max_pages=max_pages,
+    )
 
 
-def get_normal_transactions(address: Optional[str], start_block: int = 0) -> list[dict]:
-    """
-    Fetch normal (ETH) transactions for a wallet or contract address.
-    Used to inspect deployer wallet history.
-
-    REAL_BLOCKCHAIN data.
-    """
+def get_normal_transactions(
+    address: Optional[str],
+    start_block: int = 0,
+    end_block: int = 99_999_999,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> list[dict]:
+    """Fetch normal ETH transactions for an address in ascending order."""
     if not address or not isinstance(address, str) or not address.startswith("0x"):
         return []
+
     params = {
         "module": "account",
         "action": "txlist",
         "address": address,
-        "startblock": start_block,
-        "endblock": 99_999_999,
+        "startblock": int(start_block),
+        "endblock": int(end_block),
         "sort": "asc",
-        "offset": MAX_RECORDS_PER_CALL,
-        "page": 1,
     }
-    data = _call(params)
-    res = data.get("result", [])
-    return res if isinstance(res, list) else []
+    return _paginate_list_action(
+        params,
+        page_size=ACCOUNT_PAGE_SIZE,
+        max_pages=max_pages,
+    )
 
 
 def get_contract_creation(token_address: str) -> Optional[dict]:
-    """
-    Return the contract creation transaction for a token.
-    Provides: deployer address, creation timestamp, creation block.
-
-    REAL_BLOCKCHAIN data.
-    """
-    params = {
+    """Return Etherscan's contract-creation record for one contract."""
+    data = _call({
         "module": "contract",
         "action": "getcontractcreation",
         "contractaddresses": token_address,
-    }
-    data = _call(params)
-    results = data.get("result", [])
-    if isinstance(results, list) and len(results) > 0:
-        return results[0]
+    })
+    result = data.get("result", [])
+    if isinstance(result, list) and result:
+        return result[0]
     return None
 
 
 def get_contract_abi(token_address: str) -> Optional[list]:
-    """
-    Return the verified ABI for the contract if available.
-    Used for mint/pause flag detection.
-
-    Returns None if the contract is not verified.
-    REAL_BLOCKCHAIN data.
-    """
-    params = {
-        "module": "contract",
-        "action": "getabi",
-        "address": token_address,
-    }
+    """Return a verified contract ABI, or None when it is unavailable."""
     try:
-        data = _call(params)
-        import json
-        abi_val = data.get("result", "")
-        if isinstance(abi_val, list):
-            return abi_val
-        if isinstance(abi_val, str) and abi_val.startswith("["):
-            return json.loads(abi_val)
-    except Exception:
-        pass
+        data = _call({
+            "module": "contract",
+            "action": "getabi",
+            "address": token_address,
+        })
+        value = data.get("result", "")
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str) and value.startswith("["):
+            parsed = json.loads(value)
+            return parsed if isinstance(parsed, list) else None
+    except Exception as exc:
+        print(f"  [WARN] ABI unavailable for {token_address[:10]}...: {exc}")
     return None
 
 
-def data_mode() -> str:
-    """Return 'REAL_BLOCKCHAIN' if API key is configured, else 'MOCK'."""
-    return "REAL_BLOCKCHAIN" if _get_api_key() else "MOCK"
+def get_block_by_number(block_number: int) -> Optional[dict]:
+    """Fetch an Ethereum block by number through the Etherscan proxy API."""
+    data = _call({
+        "module": "proxy",
+        "action": "eth_getBlockByNumber",
+        "tag": hex(int(block_number)),
+        "boolean": "false",
+    })
+    result = data.get("result")
+    return result if isinstance(result, dict) else None
+
+
+def get_block_number_by_timestamp(timestamp: int) -> int:
+    """Return the block closest to, but not after, a Unix timestamp."""
+    data = _call({
+        "module": "block",
+        "action": "getblocknobytime",
+        "timestamp": int(timestamp),
+        "closest": "before",
+    })
+    value = data.get("result")
+    if value is None:
+        raise ValueError(f"No block returned for timestamp {timestamp}")
+    value = str(value)
+    return int(value, 16) if value.startswith("0x") else int(value)
+
+
+def get_contract_deployment_info(creation: dict) -> tuple[int, int]:
+    """
+    Return (deployment_timestamp, deployment_block).
+
+    The creation endpoint normally provides txHash. The transaction's block
+    is retrieved through the proxy API, then its timestamp is read from the
+    containing block. A timestamp from an unverified/ambiguous source is not
+    fabricated.
+    """
+    if not isinstance(creation, dict):
+        raise ValueError("Contract creation record is missing")
+
+    tx_hash = (
+        creation.get("txHash")
+        or creation.get("txhash")
+        or creation.get("transactionHash")
+    )
+
+    if tx_hash:
+        tx_data = _call({
+            "module": "proxy",
+            "action": "eth_getTransactionByHash",
+            "txhash": tx_hash,
+        })
+        tx = tx_data.get("result")
+        if isinstance(tx, dict) and tx.get("blockNumber"):
+            raw_block = str(tx["blockNumber"])
+            block_number = (
+                int(raw_block, 16) if raw_block.startswith("0x") else int(raw_block)
+            )
+            block = get_block_by_number(block_number)
+            if block and block.get("timestamp"):
+                raw_timestamp = str(block["timestamp"])
+                timestamp = (
+                    int(raw_timestamp, 16)
+                    if raw_timestamp.startswith("0x")
+                    else int(raw_timestamp)
+                )
+                return timestamp, block_number
+
+    # Some account/contract API responses include both fields. Verify the
+    # timestamp against the corresponding block when possible.
+    raw_block = creation.get("blockNumber") or creation.get("blocknumber")
+    raw_timestamp = creation.get("timeStamp") or creation.get("timestamp")
+
+    if raw_block is not None:
+        block_number = int(raw_block, 16) if str(raw_block).startswith("0x") else int(raw_block)
+        block = get_block_by_number(block_number)
+        if block and block.get("timestamp"):
+            ts = str(block["timestamp"])
+            return (
+                int(ts, 16) if ts.startswith("0x") else int(ts),
+                block_number,
+            )
+
+    if raw_timestamp is not None and raw_block is not None:
+        block_number = int(raw_block, 16) if str(raw_block).startswith("0x") else int(raw_block)
+        return int(raw_timestamp), block_number
+
+    raise ValueError(
+        "Could not verify contract deployment timestamp. "
+        "The creation transaction or its block timestamp was unavailable."
+    )
+
+
+def get_logs(
+    address: str,
+    from_block: int,
+    to_block: int,
+    topic0: str,
+    topic1: str | None = None,
+    topic2: str | None = None,
+    max_pages: int = DEFAULT_MAX_PAGES,
+) -> list[dict]:
+    """
+    Fetch contract logs with pagination.
+
+    Keep block ranges narrow. For this project the caller should pass the
+    deployment block and the first-six-hour cutoff block.
+    """
+    if int(to_block) < int(from_block):
+        return []
+
+    params = {
+        "module": "logs",
+        "action": "getLogs",
+        "fromBlock": int(from_block),
+        "toBlock": int(to_block),
+        "address": address,
+        "topic0": topic0,
+    }
+    if topic1:
+        params["topic1"] = topic1
+    if topic2:
+        params["topic2"] = topic2
+
+    return _paginate_list_action(
+        params,
+        page_size=LOG_PAGE_SIZE,
+        max_pages=max_pages,
+    )
+
+
+def eth_call(to_address: str, call_data: str, block_number: int) -> str:
+    """Execute a read-only contract call at a historical block."""
+    data = _call({
+        "module": "proxy",
+        "action": "eth_call",
+        "to": to_address,
+        "data": call_data,
+        "tag": hex(int(block_number)),
+    })
+    result = data.get("result")
+    if not isinstance(result, str) or result in ("", "0x"):
+        raise ValueError(
+            f"Historical eth_call returned no data for {to_address} "
+            f"at block {block_number}"
+        )
+    return result
