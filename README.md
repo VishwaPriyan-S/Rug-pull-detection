@@ -58,7 +58,7 @@
 
 ## Setup
 
-### 1. Install dependencies
+### 1. Install Dependencies
 
 **Linux / macOS:**
 ```bash
@@ -76,7 +76,7 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-### 2. Configure Etherscan API key
+### 2. Configure Etherscan API Key
 
 Copy `.env.example` to `.env` inside `backend/`:
 
@@ -84,15 +84,15 @@ Copy `.env.example` to `.env` inside `backend/`:
 cp .env.example .env      # Windows: copy .env.example .env
 ```
 
-Edit `backend/.env` and set `ETHERSCAN_API_KEY` (get a free key at https://etherscan.io/apis).
+Edit `backend/.env` and set `ETHERSCAN_API_KEY` (get a free key at https://etherscan.io/apis):
 - If `ETHERSCAN_API_KEY` is **set** → `REAL_BLOCKCHAIN` mode.
 - If `ETHERSCAN_API_KEY` is **not set** → `/analyze` runs in `MOCK` demo mode, and training requires `--allow-mock`.
 
 ---
 
-## How to Train
+## How to Train LightGBM
 
-All training commands are run from inside `backend/` with your virtual environment activated.
+All training commands must be run from inside `backend/` with your Python virtual environment activated.
 
 ### Option A — Full Pipeline (One Command)
 ```bash
@@ -112,9 +112,9 @@ Pass `--max-rugpull 0 --max-legit 0` to process all available tokens in both CSV
    ```bash
    python -m training.build_training_data --max-rugpull 1000 --max-legit 1000 --save-every 10
    ```
-   - Useful flags: `--no-resume` (start fresh), `--early-hours 24.0` (custom window), `--chain ETH`.
+   - Useful flags: `--no-resume` (start fresh), `--early-hours 24.0` (custom observation window), `--chain ETH`.
 
-3. **Train LightGBM** (runs Stratified 5-Fold CV, optimizes F1 threshold, and saves `backend/models/lightgbm_model.pkl` + `backend/models/feature_schema.json`):
+3. **Train LightGBM** (runs Stratified 5-Fold CV, tunes the F1 probability threshold, and writes `backend/models/lightgbm_model.pkl` + `backend/models/feature_schema.json`):
    ```bash
    python -m training.train_lightgbm
    ```
@@ -127,9 +127,11 @@ python run_pipeline.py --allow-mock --max-rugpull 60 --max-legit 20
 
 ---
 
-## How to Run the API & Web UI
+## How to Run in Python
 
-> **Note:** Do **not** run `python3 main.py` directly (`main.py` defines the FastAPI `app` without a `__main__` runner). Always start the server with **`uvicorn`**:
+### 1. Run the FastAPI Server & Web UI
+
+> **Important:** Do **not** run `python main.py` directly (`main.py` defines the FastAPI `app` without a `__main__` entrypoint). Always start the server using **`uvicorn`**:
 
 ```bash
 cd backend
@@ -139,7 +141,18 @@ uvicorn main:app --reload
 - **Web UI:** http://127.0.0.1:8000
 - **Interactive Swagger Docs:** http://127.0.0.1:8000/docs
 
-*(Ensure you have trained a model matching the current 21-feature schema before starting the server, or `load_model()` will report a schema mismatch.)*
+*(Retrain `lightgbm_model.pkl` first so it matches the 21-feature schema; otherwise `load_model()` will raise a schema mismatch.)*
+
+### 2. Run Inference Directly in Python
+
+You can also invoke the prediction pipeline directly from Python (run from `backend/`):
+
+```python
+from prediction.predictor import analyze_token
+
+result = analyze_token("0xc3c51c071e5f1eca09575ac35e90956ae3b27311")
+print(result["risk_level"], result["rug_pull_probability"])
+```
 
 ---
 
@@ -152,7 +165,7 @@ uvicorn main:app --reload
 }
 ```
 
-### Other endpoints
+### Other Endpoints
 | Endpoint | Description |
 |---|---|
 | `GET /` | Web UI (`static/index.html`) or API info |
@@ -238,5 +251,5 @@ rugpull_detection_backend/
 ## Running Unit Tests
 
 ```bash
-python3 -m unittest discover -s backend/tests -v
+python -m unittest discover -s backend/tests -v
 ```
