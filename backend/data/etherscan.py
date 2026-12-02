@@ -160,6 +160,7 @@ def _paginate_list_action(
     base_params: dict,
     page_size: int,
     max_pages: int = DEFAULT_MAX_PAGES,
+    raise_on_cap: bool = True,
 ) -> list[dict]:
     """
     Retrieve pages using a 1,000-row page size, which is compatible with
@@ -209,12 +210,35 @@ def _paginate_list_action(
         if len(rows) < page_size:
             break
     else:
-        raise ValueError(
-            f"Pagination reached {max_pages} pages. Narrow the block range "
-            "or increase the safety limit; data may be incomplete."
-        )
+        if raise_on_cap:
+            raise ValueError(
+                f"Pagination reached {max_pages} pages. Narrow the block range "
+                "or increase the safety limit; data may be incomplete."
+            )
 
     return all_rows
+
+
+def get_first_token_transfers(
+    token_address: str,
+    start_block: int = 0,
+    limit: int = 25,
+) -> list[dict]:
+    """Fetch only the earliest ERC-20 transfers for launch-anchor fallback."""
+    if not token_address or not token_address.startswith("0x"):
+        raise ValueError("A valid token contract address is required")
+    response = _call({
+        "module": "account",
+        "action": "tokentx",
+        "contractaddress": token_address,
+        "startblock": int(start_block),
+        "endblock": 99_999_999,
+        "page": 1,
+        "offset": max(1, min(int(limit), ACCOUNT_PAGE_SIZE)),
+        "sort": "asc",
+    })
+    rows = response.get("result", [])
+    return rows if isinstance(rows, list) else []
 
 
 def get_token_transfers(
@@ -247,6 +271,7 @@ def get_normal_transactions(
     start_block: int = 0,
     end_block: int = 99_999_999,
     max_pages: int = DEFAULT_MAX_PAGES,
+    raise_on_cap: bool = True,
 ) -> list[dict]:
     """Fetch normal ETH transactions for an address in ascending order."""
     if not address or not isinstance(address, str) or not address.startswith("0x"):
@@ -264,6 +289,7 @@ def get_normal_transactions(
         params,
         page_size=ACCOUNT_PAGE_SIZE,
         max_pages=max_pages,
+        raise_on_cap=raise_on_cap,
     )
 
 
@@ -399,12 +425,12 @@ def get_logs(
     topic1: str | None = None,
     topic2: str | None = None,
     max_pages: int = DEFAULT_MAX_PAGES,
+    raise_on_cap: bool = True,
 ) -> list[dict]:
     """
     Fetch contract logs with pagination.
 
-    Keep block ranges narrow. For this project the caller should pass the
-    deployment block and the first-six-hour cutoff block.
+    Keep block ranges narrow or filter by indexed topics.
     """
     if int(to_block) < int(from_block):
         return []
@@ -426,6 +452,7 @@ def get_logs(
         params,
         page_size=LOG_PAGE_SIZE,
         max_pages=max_pages,
+        raise_on_cap=raise_on_cap,
     )
 
 

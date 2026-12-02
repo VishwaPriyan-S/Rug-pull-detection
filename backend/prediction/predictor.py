@@ -11,7 +11,6 @@ import json
 import os
 import pickle
 import sys
-import time
 import warnings
 from pathlib import Path
 from typing import Optional
@@ -27,13 +26,15 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from data import etherscan as eth_api
-from data.dex_features import calculate_uniswap_v2_liquidity_features
 from data.mock_data import generate_mock_token_data
+from data.token_collector import (
+    InsufficientObservationWindowError,
+    collect_token_observation,
+)
 from features.feature_extractor import (
     EARLY_HOURS_DEFAULT,
     FEATURE_COLUMNS,
     build_feature_vector,
-    extract_features_from_etherscan,
     extract_features_from_mock,
 )
 
@@ -42,10 +43,6 @@ SCHEMA_PATH = _BACKEND_DIR / "models" / "feature_schema.json"
 
 DEFAULT_THRESHOLD_LOW = float(os.environ.get("THRESHOLD_LOW", 0.33))
 DEFAULT_THRESHOLD_MEDIUM = float(os.environ.get("THRESHOLD_MEDIUM", 0.66))
-
-
-class InsufficientObservationWindowError(ValueError):
-    """Raised when a token has not completed the configured observation window."""
 
 
 def probability_to_risk_level(
@@ -117,80 +114,8 @@ class RugPullPredictor:
         if not self.model_loaded:
             self.load_model()
 
-    @staticmethod
-    def _block_timestamp(block: dict) -> int:
-        value = block.get("timestamp")
-        if value is None:
-            raise ValueError("Cutoff block has no timestamp")
-        value = str(value)
-        return int(value, 16) if value.startswith("0x") else int(value)
-
     def _fetch_real_features(self, address: str) -> dict:
-        creation = eth_api.get_contract_creation(address)
-        if not creation:
-            raise ValueError("Etherscan contract creation record not found")
-
-        deployment_timestamp, deployment_block = eth_api.get_contract_deployment_info(creation)
-        cutoff_timestamp = deployment_timestamp + int(self.early_hours * 3600)
-
-        if cutoff_timestamp > int(time.time()):
-            raise InsufficientObservationWindowError(
-                f"This token has not completed its first {self.early_hours:g} hours. "
-                "Wait until the observation window is complete before prediction."
-            )
-
-        cutoff_block = eth_api.get_block_number_by_timestamp(cutoff_timestamp)
-        if cutoff_block < deployment_block:
-            raise ValueError("Cutoff block precedes deployment block")
-
-        cutoff_block_data = eth_api.get_block_by_number(cutoff_block)
-        if not cutoff_block_data:
-            raise ValueError("Could not retrieve observation cutoff block")
-        analysis_timestamp = self._block_timestamp(cutoff_block_data)
-
-        transfers = eth_api.get_token_transfers(
-            address, start_block=deployment_block, end_block=cutoff_block
-        )
-        contract_txs = eth_api.get_normal_transactions(
-            address, start_block=deployment_block, end_block=cutoff_block
-        )
-
-        deployer = creation.get("contractCreator") or creation.get("contractcreator")
-        if not deployer:
-            raise ValueError("Contract creator address missing")
-        deployer_txs = eth_api.get_normal_transactions(
-            deployer, start_block=deployment_block, end_block=cutoff_block
-        )
-        abi = eth_api.get_contract_abi(address)
-
-        dex_metrics = None
-        try:
-            dex_metrics = calculate_uniswap_v2_liquidity_features(
-                token_address=address,
-                deployment_block=deployment_block,
-                cutoff_block=cutoff_block,
-                early_hours=self.early_hours,
-            )
-        except Exception as exc:
-            print(f"[WARN] DEX collection failed for {address}: {exc}")
-
-        features = extract_features_from_etherscan(
-            token_address=address,
-            token_transfers=transfers,
-            normal_transactions=contract_txs,
-            contract_creation=creation,
-            deployer_transactions=deployer_txs,
-            contract_abi=abi,
-            early_hours=self.early_hours,
-            deployment_timestamp=deployment_timestamp,
-            analysis_timestamp=analysis_timestamp,
-            dex_metrics=dex_metrics,
-            lp_lock_records=None,
-            total_lp_supply=None,
-        )
-        features["deployment_block"] = deployment_block
-        features["cutoff_block"] = cutoff_block
-        return features
+        return collect_token_observation(address, early_hours=self.early_hours)
 
     def _fetch_mock_features(self, address: str) -> dict:
         mock = generate_mock_token_data(address, early_hours=self.early_hours)
@@ -246,6 +171,7 @@ class RugPullPredictor:
             "feature_quality": {
                 "holder_balance_status": features.get("holder_balance_status"),
                 "dex_pair_found": features.get("dex_pair_found"),
+                "anchor_type": features.get("anchor_type"),
                 "observation_hours_actual": features.get("observation_hours_actual"),
             },
             "thresholds": {

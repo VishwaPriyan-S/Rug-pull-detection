@@ -1,16 +1,24 @@
 """
 backend/training/build_training_data.py
 
-Build a real-blockchain training dataset using a completed early-life window.
-Uses the same feature extractor and DEX collector as prediction.
+Build a real-blockchain training dataset using the active-launch early-life
+observation window. Uses the exact same token_collector + feature_extractor
+pipeline as live inference.
+
+Features:
+  - Reads rug-pull addresses (label=1) from data/rugpull_full_dataset_new.csv
+  - Reads non-rug-pull addresses (label=0) from data/legitimate_tokens.csv
+    (falling back to the 20 curated LEGITIMATE_TOKENS if the CSV is absent)
+  - Supports incremental checkpointing & resume (--resume / --save-every)
+  - Refuses silent MOCK fallback unless --allow-mock is explicitly passed
 """
 
 from __future__ import annotations
 
 import argparse
 import sys
-import time
 from pathlib import Path
+from typing import Optional
 
 import pandas as pd
 
@@ -20,12 +28,12 @@ if str(_BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(_BACKEND_DIR))
 
 from data import etherscan as eth_api
-from data.dex_features import calculate_uniswap_v2_liquidity_features
 from data.mock_data import generate_mock_token_data
+from data.token_collector import collect_token_observation
 from features.feature_extractor import (
     EARLY_HOURS_DEFAULT,
     FEATURE_COLUMNS,
-    extract_features_from_etherscan,
+    MISSING_SENTINEL,
     extract_features_from_mock,
 )
 
@@ -53,111 +61,18 @@ LEGITIMATE_TOKENS = [
     {"address": "0x8290333cef9e6d528dd5618fb97a76f268f3edd4", "name": "ANKR"},
 ]
 
-
-def _block_timestamp(block: dict) -> int:
-    value = block.get("timestamp")
-    if value is None:
-        raise ValueError("Cutoff block response has no timestamp")
-    value = str(value)
-    return int(value, 16) if value.startswith("0x") else int(value)
+DEFAULT_RUGPULL_CSV = _PROJECT_DIR / "data" / "rugpull_full_dataset_new.csv"
+DEFAULT_LEGIT_CSV = _PROJECT_DIR / "data" / "legitimate_tokens.csv"
+DEFAULT_OUT_CSV = _PROJECT_DIR / "dataset" / "training_features.csv"
 
 
-def _fetch_real_features(address: str, early_hours: float) -> dict:
-    creation = eth_api.get_contract_creation(address)
-    if not creation:
-        raise ValueError("Contract creation record not found")
-
-    deployment_timestamp, deployment_block = eth_api.get_contract_deployment_info(creation)
-    cutoff_timestamp = deployment_timestamp + int(early_hours * 3600)
-
-    if cutoff_timestamp > int(time.time()):
-        raise ValueError(
-            f"Observation window is not complete: token is younger than "
-            f"{early_hours:g} hours."
-        )
-
-    cutoff_block = eth_api.get_block_number_by_timestamp(cutoff_timestamp)
-    if cutoff_block < deployment_block:
-        raise ValueError("Cutoff block precedes deployment block")
-
-    cutoff_block_data = eth_api.get_block_by_number(cutoff_block)
-    if not cutoff_block_data:
-        raise ValueError("Could not retrieve cutoff block")
-    analysis_timestamp = _block_timestamp(cutoff_block_data)
-
-    transfers = eth_api.get_token_transfers(
-        address, start_block=deployment_block, end_block=cutoff_block
+def _is_valid_eth_address(addr: str) -> bool:
+    s = str(addr).strip().lower()
+    return (
+        len(s) == 42
+        and s.startswith("0x")
+        and all(ch in "0123456789abcdef" for ch in s[2:])
     )
-    contract_txs = eth_api.get_normal_transactions(
-        address, start_block=deployment_block, end_block=cutoff_block
-    )
-
-    deployer = creation.get("contractCreator") or creation.get("contractcreator")
-    if not deployer:
-        raise ValueError("Contract creator address missing")
-    deployer_txs = eth_api.get_normal_transactions(
-        deployer, start_block=deployment_block, end_block=cutoff_block
-    )
-    abi = eth_api.get_contract_abi(address)
-
-    dex_metrics = None
-    try:
-        dex_metrics = calculate_uniswap_v2_liquidity_features(
-            token_address=address,
-            deployment_block=deployment_block,
-            cutoff_block=cutoff_block,
-            early_hours=early_hours,
-        )
-    except Exception as exc:
-        print(f"      [WARN] DEX collection failed: {exc}")
-
-    print(
-        f"      Blocks {deployment_block:,}–{cutoff_block:,} | "
-        f"transfers={len(transfers):,} | deployer txs={len(deployer_txs):,} | "
-        f"holders={dex_metrics.get('uniswap_v2_pair_count', 0) if dex_metrics else 'DEX unavailable'}"
-    )
-    if dex_metrics:
-        print(
-            f"      DEX status={dex_metrics.get('dex_data_status')} | "
-            f"pair_found={dex_metrics.get('dex_pair_found')} | "
-            f"removal_velocity={dex_metrics.get('liquidity_removal_velocity')}"
-        )
-
-    features = extract_features_from_etherscan(
-        token_address=address,
-        token_transfers=transfers,
-        normal_transactions=contract_txs,
-        contract_creation=creation,
-        deployer_transactions=deployer_txs,
-        contract_abi=abi,
-        early_hours=early_hours,
-        deployment_timestamp=deployment_timestamp,
-        analysis_timestamp=analysis_timestamp,
-        dex_metrics=dex_metrics,
-        lp_lock_records=None,
-        total_lp_supply=None,
-    )
-
-    features["deployment_block"] = deployment_block
-    features["cutoff_block"] = cutoff_block
-    features["holder_balance_status"] = features.get("holder_balance_status", "unknown")
-    if len(transfers) and len(transfers) % 1000 == 0:
-        features["transfer_count_page_boundary_warning"] = True
-        print(
-            "      [WARN] Transfer count is an exact multiple of 1,000. "
-            "Inspect pagination diagnostics before treating it as complete."
-        )
-    else:
-        features["transfer_count_page_boundary_warning"] = False
-    if len(deployer_txs) and len(deployer_txs) % 1000 == 0:
-        features["deployer_count_page_boundary_warning"] = True
-        print(
-            "      [WARN] Deployer transaction count is an exact multiple of 1,000."
-        )
-    else:
-        features["deployer_count_page_boundary_warning"] = False
-
-    return features
 
 
 def _fetch_mock_features(address: str, label: int, early_hours: float) -> dict:
@@ -165,10 +80,16 @@ def _fetch_mock_features(address: str, label: int, early_hours: float) -> dict:
     return extract_features_from_mock(mock)
 
 
-def _process_address(address: str, label: int, use_real: bool, early_hours: float):
+def _process_address(
+    address: str,
+    label: int,
+    use_real: bool,
+    early_hours: float,
+    verbose: bool = True,
+) -> Optional[dict]:
     try:
         features = (
-            _fetch_real_features(address, early_hours)
+            collect_token_observation(address, early_hours=early_hours, verbose=verbose)
             if use_real
             else _fetch_mock_features(address, label, early_hours)
         )
@@ -180,21 +101,118 @@ def _process_address(address: str, label: int, use_real: bool, early_hours: floa
         return None
 
 
+def _load_legit_candidates(
+    legit_csv: Optional[str | Path],
+    chain_filter: str,
+    rugpull_set: set[str],
+    max_legit: int,
+) -> list[dict]:
+    path = Path(legit_csv) if legit_csv else DEFAULT_LEGIT_CSV
+    if path.exists():
+        df = pd.read_csv(path)
+        df.columns = df.columns.astype(str).str.strip()
+        if "address" not in df.columns:
+            raise ValueError(f"Legitimate token CSV missing 'address' column: {path}")
+        if "Chain" in df.columns:
+            chain = df["Chain"].astype(str).str.strip().str.upper()
+            df = df.loc[chain == chain_filter.upper()]
+
+        candidates: list[dict] = []
+        seen: set[str] = set()
+        for _, row in df.iterrows():
+            addr = str(row["address"]).strip().lower()
+            if not _is_valid_eth_address(addr) or addr in seen or addr in rugpull_set:
+                continue
+            seen.add(addr)
+            name = str(row.get("symbol") or row.get("name") or "").strip()
+            candidates.append({"address": addr, "name": name})
+            if max_legit > 0 and len(candidates) >= max_legit:
+                break
+        print(f"Loaded {len(candidates)} legitimate tokens from {path}")
+        return candidates
+
+    print(
+        f"[WARN] {path} not found — using built-in {len(LEGITIMATE_TOKENS)} "
+        "LEGITIMATE_TOKENS. Run 'python -m training.collect_legit_tokens' for a larger dataset."
+    )
+    candidates = [
+        t for t in LEGITIMATE_TOKENS
+        if t["address"].lower() not in rugpull_set
+    ]
+    return candidates[:max_legit] if max_legit > 0 else candidates
+
+
+def _load_existing_checkpoint(
+    out_file: Path,
+    early_hours: float,
+    use_real: bool,
+) -> tuple[list[dict], set[str]]:
+    if not out_file.exists():
+        return [], set()
+    try:
+        df = pd.read_csv(out_file)
+    except Exception as exc:
+        print(f"[WARN] Could not read existing checkpoint {out_file}: {exc}")
+        return [], set()
+
+    required = set(FEATURE_COLUMNS) | {"address", "label"}
+    if not required.issubset(df.columns):
+        print("[WARN] Existing CSV has an older feature schema — starting fresh.")
+        return [], set()
+
+    if "early_hours" in df.columns:
+        df = df[pd.to_numeric(df["early_hours"], errors="coerce") == float(early_hours)]
+    if use_real and "data_mode" in df.columns:
+        df = df[df["data_mode"] == "REAL_BLOCKCHAIN"]
+
+    if df.empty:
+        return [], set()
+
+    df = df.drop_duplicates(subset=["address"], keep="last")
+    rows = df.to_dict(orient="records")
+    done_addrs = {str(r["address"]).strip().lower() for r in rows}
+    print(f"Resuming from checkpoint: {len(rows)} rows already collected.")
+    return rows, done_addrs
+
+
+def _save_dataframe(rows: list[dict], out_file: Path) -> pd.DataFrame:
+    df = pd.DataFrame(rows)
+    for column in FEATURE_COLUMNS:
+        if column not in df.columns:
+            df[column] = MISSING_SENTINEL
+    df = df.drop_duplicates(subset=["address"], keep="last")
+    out_file.parent.mkdir(parents=True, exist_ok=True)
+    df.to_csv(out_file, index=False)
+    return df
+
+
 def build_training_data(
-    csv_path: str,
-    out_path: str,
-    max_rugpull: int = 100,
-    max_legit: int = 20,
+    csv_path: str = str(DEFAULT_RUGPULL_CSV),
+    out_path: str = str(DEFAULT_OUT_CSV),
+    legit_csv_path: Optional[str] = None,
+    max_rugpull: int = 500,
+    max_legit: int = 500,
     early_hours: float = EARLY_HOURS_DEFAULT,
     chain_filter: str = "ETH",
+    resume: bool = True,
+    save_every: int = 10,
+    allow_mock: bool = False,
 ) -> pd.DataFrame:
     if early_hours <= 0:
         raise ValueError("early_hours must be greater than zero")
+
     use_real = eth_api.data_mode() == "REAL_BLOCKCHAIN"
+    if not use_real and not allow_mock:
+        raise RuntimeError(
+            "ETHERSCAN_API_KEY is not set. Real blockchain data is required for "
+            "training (pass --allow-mock only for synthetic pipeline smoke tests)."
+        )
+
     print("=" * 60)
-    print(f"  Data mode : {'REAL_BLOCKCHAIN' if use_real else 'MOCK'}")
-    print(f"  Early detection window : {early_hours} hours")
-    print(f"  Chain filter : {chain_filter}")
+    print(f"  Data mode              : {'REAL_BLOCKCHAIN' if use_real else 'MOCK'}")
+    print(f"  Early detection window : {early_hours} hours (launch-anchored)")
+    print(f"  Chain filter           : {chain_filter}")
+    print(f"  Resume checkpoint      : {resume}")
     print("=" * 60)
 
     source = Path(csv_path)
@@ -209,84 +227,122 @@ def build_training_data(
     chain = raw["Chain"].astype(str).str.strip().str.upper()
     addresses = raw.loc[chain == chain_filter.upper(), "address"].dropna().astype(str).str.strip()
 
-    unique_addresses = []
-    seen = set()
+    all_rugpull_set: set[str] = set()
+    unique_addresses: list[str] = []
     for address in addresses:
         key = address.lower()
-        if len(key) == 42 and key.startswith("0x") and key not in seen:
-            seen.add(key)
-            unique_addresses.append(address)
-    rugpull_addresses = unique_addresses[:max_rugpull]
+        if _is_valid_eth_address(key) and key not in all_rugpull_set:
+            all_rugpull_set.add(key)
+            unique_addresses.append(key)
 
-    print(f"\nRug-pull addresses ({chain_filter}): {len(rugpull_addresses)}")
-    rows = []
-    print("\nFetching rug-pull tokens (label=1)...")
-    for i, address in enumerate(rugpull_addresses, 1):
-        print(f"  [{i}/{len(rugpull_addresses)}] {address}")
-        row = _process_address(address, 1, use_real, early_hours)
-        if row is not None:
-            rows.append(row)
+    rugpull_addresses = (
+        unique_addresses[:max_rugpull] if max_rugpull > 0 else unique_addresses
+    )
+    legit_candidates = _load_legit_candidates(
+        legit_csv_path, chain_filter, all_rugpull_set, max_legit
+    )
 
-    legit_subset = LEGITIMATE_TOKENS[:max_legit]
-    print(f"\nFetching legitimate tokens (label=0): {len(legit_subset)} tokens")
-    for i, token in enumerate(legit_subset, 1):
-        address = token["address"]
-        if address.lower() in seen:
-            print(f"  [SKIP] {token['name']} also appears in rug-pull labels")
-            continue
-        print(f"  [{i}/{len(legit_subset)}] {token['name']} ({address})")
-        row = _process_address(address, 0, use_real, early_hours)
-        if row is not None:
-            row["token_name"] = token["name"]
-            rows.append(row)
+    out_file = Path(out_path)
+    if resume:
+        rows, done_addrs = _load_existing_checkpoint(out_file, early_hours, use_real)
+    else:
+        rows, done_addrs = [], set()
+
+    pending_rug = [a for a in rugpull_addresses if a not in done_addrs]
+    pending_legit = [t for t in legit_candidates if t["address"] not in done_addrs]
+
+    print(
+        f"\nRug-pull targets: {len(rugpull_addresses)} "
+        f"(pending={len(pending_rug)}, cached={len(rugpull_addresses) - len(pending_rug)})"
+    )
+    print(
+        f"Legitimate targets: {len(legit_candidates)} "
+        f"(pending={len(pending_legit)}, cached={len(legit_candidates) - len(pending_legit)})"
+    )
+
+    new_since_save = 0
+
+    def _maybe_flush():
+        nonlocal new_since_save
+        if save_every > 0 and new_since_save >= save_every:
+            _save_dataframe(rows, out_file)
+            new_since_save = 0
+
+    if pending_rug:
+        print("\nFetching rug-pull tokens (label=1)...")
+        for i, address in enumerate(pending_rug, 1):
+            print(f"  [{i}/{len(pending_rug)}] {address}")
+            row = _process_address(address, 1, use_real, early_hours)
+            if row is not None:
+                rows.append(row)
+                done_addrs.add(address)
+                new_since_save += 1
+                _maybe_flush()
+
+    if pending_legit:
+        print(f"\nFetching legitimate tokens (label=0): {len(pending_legit)} pending")
+        for i, token in enumerate(pending_legit, 1):
+            address = token["address"]
+            label_name = token.get("name") or address[:10]
+            print(f"  [{i}/{len(pending_legit)}] {label_name} ({address})")
+            row = _process_address(address, 0, use_real, early_hours)
+            if row is not None:
+                row["token_name"] = token.get("name", "")
+                rows.append(row)
+                done_addrs.add(address)
+                new_since_save += 1
+                _maybe_flush()
 
     if not rows:
         raise RuntimeError("No rows collected. Check Etherscan API key and source data.")
 
-    df = pd.DataFrame(rows)
+    df = _save_dataframe(rows, out_file)
     if df["label"].nunique() != 2:
         raise RuntimeError(
             f"Both classes are required; collected labels: {df['label'].value_counts().to_dict()}"
         )
 
-    for column in FEATURE_COLUMNS:
-        if column not in df.columns:
-            df[column] = -1.0
-
-    # Fail early if a model feature has no measured values at all.
+    print("\nFeature coverage summary:")
     for column in FEATURE_COLUMNS:
         numeric = pd.to_numeric(df[column], errors="coerce")
-        available = numeric.notna() & (numeric != -1.0)
+        available = numeric.notna() & (numeric != MISSING_SENTINEL)
         print(
-            f"  {column:<34} available={int(available.sum()):>3}/{len(df)} "
+            f"  {column:<34} available={int(available.sum()):>4}/{len(df)} "
             f"unique={numeric[available].nunique()}"
         )
-
-    output = Path(out_path)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    df.to_csv(output, index=False)
 
     print("\nLabel distribution:")
     print(df["label"].value_counts().sort_index().to_string())
     print(f"Total rows: {len(df)}")
-    print(f"Saved training data to: {output.resolve()}")
+    print(f"Saved training data to: {out_file.resolve()}")
     return df
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Build early-life rug-pull training data")
-    parser.add_argument("--csv", default=str(_PROJECT_DIR / "data" / "rugpull_full_dataset_new.csv"))
-    parser.add_argument("--out", default=str(_PROJECT_DIR / "dataset" / "training_features.csv"))
-    parser.add_argument("--max-rugpull", type=int, default=100)
-    parser.add_argument("--max-legit", type=int, default=20)
-    parser.add_argument("--early-hours", type=float, default=6.0)
+    parser = argparse.ArgumentParser(
+        description="Build launch-anchored early-life rug-pull training data"
+    )
+    parser.add_argument("--csv", default=str(DEFAULT_RUGPULL_CSV))
+    parser.add_argument("--legit-csv", default=str(DEFAULT_LEGIT_CSV))
+    parser.add_argument("--out", default=str(DEFAULT_OUT_CSV))
+    parser.add_argument("--max-rugpull", type=int, default=500, help="0 = all")
+    parser.add_argument("--max-legit", type=int, default=500, help="0 = all")
+    parser.add_argument("--early-hours", type=float, default=EARLY_HOURS_DEFAULT)
     parser.add_argument("--chain", default="ETH")
+    parser.add_argument("--no-resume", action="store_true")
+    parser.add_argument("--save-every", type=int, default=10)
+    parser.add_argument("--allow-mock", action="store_true")
     args = parser.parse_args()
+
     build_training_data(
         csv_path=args.csv,
         out_path=args.out,
+        legit_csv_path=args.legit_csv,
         max_rugpull=args.max_rugpull,
         max_legit=args.max_legit,
         early_hours=args.early_hours,
         chain_filter=args.chain,
+        resume=not args.no_resume,
+        save_every=args.save_every,
+        allow_mock=args.allow_mock,
     )

@@ -1,0 +1,149 @@
+================================================================================
+RUG PULL DETECTION BACKEND — CHANGE LOG & TECHNICAL SUMMARY
+Date: 2026-12-02
+Branch: main (HEAD at 0610648 + uncommitted pipeline upgrades)
+================================================================================
+
+1. GIT BRANCH MERGE
+--------------------------------------------------------------------------------
+- Fetched remote branch `origin/rugpull-update` (commit 0610648:
+  "changes on feature variables and calculatioins").
+- Fast-forward merged `origin/rugpull-update` into local `main` (51fa96e..0610648).
+- Note: `origin/main` has NOT been pushed yet.
+- Security Note from commit 0610648:
+  Two stray files whose filenames are API keys were included in `rugpull-update`:
+    - backend/4TMTKKETGY1YGEE6NJNMIZPNMDT376K6GA
+    - backend/sk-user-...
+  Rotate/revoke those keys and delete both files before pushing `main`.
+
+
+2. CORE DESIGN IMPROVEMENTS IMPLEMENTED
+--------------------------------------------------------------------------------
+A. Launch-Anchored Observation Window (Solves Idle-Deployment Issue)
+   Previously, the 6-hour observation window always started at contract
+   `deployment_timestamp`. In `dataset/training_features.csv`, 9/60 rug pulls
+   and 6/20 legitimate tokens had `num_transfers == 0` because liquidity/trading
+   had not started yet during the first 6 hours after deployment.
+
+   Now, `_resolve_launch_anchor` in `backend/data/token_collector.py` sets `t = 0`
+   (`anchor_timestamp`) using a 3-step priority:
+     1) First Uniswap V2 `Mint` event (`anchor_type = "uniswap_v2_mint"`),
+        prioritizing pairs quoted in WETH, USDC, USDT, or DAI to avoid dust pairs.
+     2) Fallback: First ERC-20 `Transfer` event (`anchor_type = "first_transfer"`),
+        preferring non-mint transfers.
+     3) Fallback: Contract `deployment_timestamp` (`anchor_type = "deployment"`).
+
+   - `deploy_to_launch_delay_hours = (anchor_timestamp - deployment_timestamp) / 3600`
+     is preserved as a model feature.
+   - Token balances are still reconstructed starting from `deployment_timestamp`
+     through `effective_cutoff` so initial token mints to the deployer prior to
+     LP launch do not trigger false `negative_balance_detected` errors.
+
+B. Shared Real-Blockchain Collector (Training-Serving Parity)
+   - Created `backend/data/token_collector.py` (`collect_token_observation`) so
+     both `build_training_data.py` and `predictor.py` execute the exact same
+     anchor lookup, Etherscan query, DEX inspection, and feature extraction code.
+
+C. Expanded Feature Schema (11 -> 21 Features)
+   Updated `FEATURE_COLUMNS` in `backend/features/feature_extractor.py`:
+     1.  num_transfers                (active window: [anchor, cutoff])
+     2.  transfers_first_hour         (active window first 1h burst)
+     3.  early_transfer_ratio         (transfers_first_hour / num_transfers)
+     4.  num_unique_holders           (positive net balances at cutoff)
+     5.  num_unique_senders           (distinct senders in active window)
+     6.  holder_concentration         (top holder share from net balances)
+     7.  gini_coefficient             (Gini of positive net balances)
+     8.  deployer_tx_count            (deployer txs in active window)
+     9.  deployer_pre_tx_count        (deployer txs prior to deployment_block)
+     10. deploy_to_launch_delay_hours (hours between deploy and launch anchor)
+     11. is_contract_verified         (1.0 if ABI verified on Etherscan, else 0.0)
+     12. mint_flag                    (ABI function check, -1 if unverified)
+     13. pause_flag                   (ABI function check, -1 if unverified)
+     14. blacklist_flag               (ABI blacklist/blocklist/antibot/freeze)
+     15. tax_modify_flag              (ABI setFee/setTax/updateTax/etc.)
+     16. dex_pair_found               (1.0 / 0.0 / -1.0)
+     17. lp_mint_count                (Uniswap V2 Mint events in window)
+     18. lp_burn_count                (Uniswap V2 Burn events in window)
+     19. net_liquidity_retained_ratio (max(0.0, 1.0 - liquidity_removed_ratio))
+     20. liquidity_removed_ratio      (removed_raw / added_raw)
+     21. liquidity_removal_velocity   (removed_ratio * 100 / early_hours)
+
+D. Non-Rug-Pull Token Collection & Resumable Dataset Builder
+   - Created `backend/training/collect_legit_tokens.py` to fetch Ethereum
+     mainnet tokens from Uniswap, CoinGecko, and 1inch token lists into
+     `data/legitimate_tokens.csv`, deduplicated and excluding every address in
+     `data/rugpull_full_dataset_new.csv`.
+   - Updated `backend/training/build_training_data.py`:
+       * Loads `data/legitimate_tokens.csv` automatically when present.
+       * Added incremental checkpointing & resume (`--save-every`, `--no-resume`)
+         so multi-hour Etherscan collection runs do not lose progress.
+       * Refuses silent MOCK fallback unless `--allow-mock` is explicitly passed.
+
+E. Upgraded LightGBM Training Pipeline
+   - Updated `backend/training/train_lightgbm.py`:
+       * Added Stratified K-Fold CV (up to 5 folds) with early stopping.
+       * Computes Precision-Recall F1-optimal probability threshold on out-of-fold
+         predictions and saves `optimal_threshold` + `cv_metrics` in
+         `backend/models/feature_schema.json`.
+       * Added stronger regularization (`min_child_samples`, `subsample`,
+         `colsample_bytree`, `reg_alpha`, `reg_lambda`).
+       * Added optional `--chronological` time-based train/test split.
+
+
+3. FILES CREATED & MODIFIED
+--------------------------------------------------------------------------------
+Created:
+  - backend/data/token_collector.py
+  - backend/training/collect_legit_tokens.py
+  - backend/tests/test_launch_anchor_and_features.py
+  - CHANGES_LOG.txt
+
+Modified:
+  - backend/data/dex_features.py
+  - backend/data/etherscan.py
+  - backend/data/mock_data.py
+  - backend/features/feature_extractor.py
+  - backend/prediction/predictor.py
+  - backend/training/build_training_data.py
+  - backend/training/train_lightgbm.py
+  - backend/run_pipeline.py
+
+
+4. VERIFICATION STATUS
+--------------------------------------------------------------------------------
+- Syntax check: `python3 -m py_compile` passed on all 11 modified/new Python
+  files.
+- Unit tests: `python3 -m unittest discover -s backend/tests -v` ran 4 unit
+  tests (using mocked Etherscan calls and stubbed `requests`/`dotenv`) and all
+  4 passed.
+- Not yet run: live Etherscan data collection, `collect_legit_tokens.py`, and
+  `train_lightgbm.py` (this Linux environment has no `ETHERSCAN_API_KEY` and
+  third-party packages are only in the Windows `backend/.venv`).
+
+
+5. COMMANDS TO RUN NEXT (IN YOUR PYTHON ENVIRONMENT WITH ETHERSCAN_API_KEY)
+--------------------------------------------------------------------------------
+From `backend/`:
+
+  # Step 1: Collect verified legitimate ETH tokens into data/legitimate_tokens.csv
+  python -m training.collect_legit_tokens --max-tokens 2500
+
+  # Step 2: Build resumable real-blockchain training dataset
+  python -m training.build_training_data --max-rugpull 1000 --max-legit 1000 --save-every 10
+
+  # Step 3: Retrain LightGBM (required to match the new 21-feature schema)
+  python -m training.train_lightgbm
+
+  # Or run all three together:
+  python run_pipeline.py --collect-legit --max-rugpull 1000 --max-legit 1000
+
+
+6. REMAINING FOLLOW-UPS
+--------------------------------------------------------------------------------
+- Rotate/revoke the two API keys exposed in commit 0610648 and remove those two
+  stray files from `backend/`.
+- Update `backend/static/index.html` and `backend/static/app.js` if you want the
+  web UI cards to display the new features (`dex_pair_found`,
+  `liquidity_removed_ratio`, `deploy_to_launch_delay_hours`, etc.).
+- Retrain `backend/models/lightgbm_model.pkl` so it matches the 21-feature schema.
+================================================================================

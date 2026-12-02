@@ -7,10 +7,11 @@
 
 | Stage | Component | Status |
 |---|---|---|
-| 1 | Blockchain Data (Etherscan) | ✅ Implemented |
-| 1 | Feature Extraction | ✅ Implemented |
-| 1 | LightGBM Training | ✅ Implemented |
-| 1 | FastAPI `/analyze` | ✅ Implemented |
+| 1 | Blockchain Data (Etherscan V2 + Uniswap V2) | ✅ Implemented |
+| 1 | Launch-Anchored Feature Extraction (21 features) | ✅ Implemented |
+| 1 | Non-Rug-Pull Token Collector (`collect_legit_tokens.py`) | ✅ Implemented |
+| 1 | LightGBM Training (5-Fold CV + F1 Threshold Tuning) | ✅ Implemented |
+| 1 | FastAPI `/analyze` + Web UI | ✅ Implemented |
 | 2 | GraphSAGE Branch | 🔜 Next stage |
 | 3 | Fusion Classifier | 🔜 Future |
 
@@ -18,14 +19,10 @@
 
 ## Dataset Reality
 
-The file `data/rugpull_full_dataset_new.csv` contains:
-- **2,391 rows** of known rug-pull token records
-- Columns: `No.`, `Chain`, `address`, `Losses`, `Type`, `Root Causes`, `Sources`, `URL`
-- **ALL rows are label=1 (rug pull)**
-
-**The label-imbalance problem is solved** by supplementing with 20 verified
-legitimate tokens (USDC, LINK, UNI, AAVE, etc.) as label=0 negatives.
-These are fetched via the same Etherscan pipeline.
+- **Rug-pull positives (`label=1`)**: `data/rugpull_full_dataset_new.csv` contains **2,391** records (**2,303 ETH**, **88 BSC**).
+- **Legitimate negatives (`label=0`)**:
+  - Run `python -m training.collect_legit_tokens` to gather up to **2,500+** verified non-rug Ethereum tokens from Uniswap, CoinGecko, and 1inch token lists into `data/legitimate_tokens.csv` (automatically excluding any address in `rugpull_full_dataset_new.csv`).
+  - If `data/legitimate_tokens.csv` is not present, `build_training_data.py` falls back to the 20 curated `LEGITIMATE_TOKENS`.
 
 ---
 
@@ -36,28 +33,25 @@ These are fetched via the same Etherscan pipeline.
             |
             | token_address (0x...)
             v
-         FastAPI  POST /analyze
+     FastAPI  POST /analyze
             |
             v
-     Etherscan API  (or MOCK if no key)
+   Etherscan V2 + Uniswap V2 Logs  (or MOCK if no API key)
             |
             v
-   Feature Extraction (first 6 hours of token life)
-     - num_transfers
-     - num_unique_holders
-     - holder_concentration (Gini)
-     - deployer_tx_count
-     - contract_age_days
-     - mint_flag / pause_flag
+   Launch Anchor Resolution:
+     1. First Uniswap V2 Mint (preferred quote: WETH/USDC/USDT/DAI)
+     2. Fallback -> First ERC-20 Transfer
+     3. Fallback -> Contract Deployment
             |
             v
-        LightGBM
+   Feature Extraction (first 6h from launch anchor; balances from deployment)
             |
             v
-   rug_pull_probability  [0.0 → 1.0]
+   LightGBM (5-Fold CV + F1-tuned threshold)
             |
             v
-   LOW / MEDIUM / HIGH
+   rug_pull_probability  [0.0 -> 1.0]  ->  LOW / MEDIUM / HIGH
 ```
 
 ---
@@ -66,14 +60,15 @@ These are fetched via the same Etherscan pipeline.
 
 ### 1. Install dependencies
 
-```powershell
+**Linux / macOS:**
+```bash
 cd backend
-.venv\Scripts\activate       # use existing venv
+python3 -m venv venv
+source venv/bin/activate
 pip install -r requirements.txt
 ```
 
-Or create a new venv:
-
+**Windows (PowerShell):**
 ```powershell
 cd backend
 python -m venv .venv
@@ -83,116 +78,119 @@ pip install -r requirements.txt
 
 ### 2. Configure Etherscan API key
 
-Copy the template:
+Copy `.env.example` to `.env` inside `backend/`:
 
-```powershell
-copy .env.example .env
+```bash
+cp .env.example .env      # Windows: copy .env.example .env
 ```
 
-Edit `.env` and replace `your_etherscan_api_key_here` with your real key.
-
-Get a free key at: https://etherscan.io/apis
-
-If you skip this step → the system runs in **MOCK mode** (demo only).
+Edit `backend/.env` and set `ETHERSCAN_API_KEY` (get a free key at https://etherscan.io/apis).
+- If `ETHERSCAN_API_KEY` is **set** → `REAL_BLOCKCHAIN` mode.
+- If `ETHERSCAN_API_KEY` is **not set** → `/analyze` runs in `MOCK` demo mode, and training requires `--allow-mock`.
 
 ---
 
-## Running the Pipeline (for the Demo)
+## How to Train
 
-### Step 1 — Build training data + train LightGBM
+All training commands are run from inside `backend/` with your virtual environment activated.
 
-```powershell
+### Option A — Full Pipeline (One Command)
+```bash
 cd backend
-python run_pipeline.py
+python run_pipeline.py --collect-legit --max-rugpull 1000 --max-legit 1000
+```
+Pass `--max-rugpull 0 --max-legit 0` to process all available tokens in both CSVs.
+
+### Option B — Step-by-Step (Recommended for Large Datasets)
+
+1. **Collect verified legitimate ETH tokens** into `data/legitimate_tokens.csv`:
+   ```bash
+   python -m training.collect_legit_tokens --max-tokens 2500
+   ```
+
+2. **Build the training dataset** into `dataset/training_features.csv` (resumable with incremental checkpoints every 10 tokens):
+   ```bash
+   python -m training.build_training_data --max-rugpull 1000 --max-legit 1000 --save-every 10
+   ```
+   - Useful flags: `--no-resume` (start fresh), `--early-hours 24.0` (custom window), `--chain ETH`.
+
+3. **Train LightGBM** (runs Stratified 5-Fold CV, optimizes F1 threshold, and saves `backend/models/lightgbm_model.pkl` + `backend/models/feature_schema.json`):
+   ```bash
+   python -m training.train_lightgbm
+   ```
+   - Add `--chronological` to evaluate on a time-ordered 80/20 split instead of a stratified split.
+
+### Quick Smoke Test Without an API Key (Demo Only)
+```bash
+python run_pipeline.py --allow-mock --max-rugpull 60 --max-legit 20
 ```
 
-This will:
-1. Fetch features for ~60 rug-pull tokens (ETH only)
-2. Fetch features for ~20 legitimate tokens
-3. Train LightGBM
-4. Print real Accuracy / Precision / Recall / F1 / PR-AUC metrics
-5. Save `models/lightgbm_model.pkl` and `models/feature_schema.json`
+---
 
-### Step 2 — Start the API
+## How to Run the API & Web UI
 
-```powershell
+> **Note:** Do **not** run `python3 main.py` directly (`main.py` defines the FastAPI `app` without a `__main__` runner). Always start the server with **`uvicorn`**:
+
+```bash
 cd backend
 uvicorn main:app --reload
 ```
 
-API: http://127.0.0.1:8000
-Swagger: http://127.0.0.1:8000/docs
+- **Web UI:** http://127.0.0.1:8000
+- **Interactive Swagger Docs:** http://127.0.0.1:8000/docs
+
+*(Ensure you have trained a model matching the current 21-feature schema before starting the server, or `load_model()` will report a schema mismatch.)*
 
 ---
 
 ## API Endpoints
 
-### `POST /analyze` — Main prediction
-
+### `POST /analyze`
 ```json
-POST /analyze
 {
     "token_address": "0xc3c51c071e5f1eca09575ac35e90956ae3b27311"
 }
 ```
 
-Response:
-
-```json
-{
-    "token_address": "0xc3c51c071e5f1eca09575ac35e90956ae3b27311",
-    "rug_pull_probability": 0.87,
-    "risk_level": "HIGH",
-    "data_mode": "REAL_BLOCKCHAIN",
-    "early_hours": 6.0,
-    "features": {
-        "num_transfers": 842,
-        "num_unique_holders": 132,
-        "holder_concentration": 0.72,
-        "gini_coefficient": 0.81,
-        "deployer_tx_count": 3,
-        "contract_age_days": 91.2,
-        "avg_tx_value_eth": 0.04,
-        "mint_flag": 1,
-        "pause_flag": 0,
-        "lp_lock_status": null,
-        "liquidity_removal_velocity": null
-    },
-    "thresholds": { "low": 0.33, "medium": 0.66 },
-    "model_metrics": { "pr_auc": 0.91, "precision": 0.88, "recall": 0.85 }
-}
-```
-
 ### Other endpoints
-
 | Endpoint | Description |
 |---|---|
-| `GET /` | Project info + model status |
-| `GET /health` | Health check |
-| `GET /model/status` | Model loaded, feature schema, training metrics |
-| `GET /dataset/stats` | Stats from the raw CSV |
-| `GET /architecture` | Full planned architecture |
+| `GET /` | Web UI (`static/index.html`) or API info |
+| `GET /api/info` | Project info + model status |
+| `GET /health` | Health check & `data_mode` |
+| `GET /model/status` | Model loaded, feature schema, CV & test metrics |
+| `GET /dataset/stats` | Stats from the raw rug-pull CSV |
+| `GET /architecture` | Full planned Stage 1/2/3 architecture |
 
 ---
 
-## Feature Schema
+## Feature Schema (21 Features)
 
-| Feature | Source | Early-window? |
-|---|---|---|
-| `num_transfers` | Etherscan `tokentx` | ✅ Yes |
-| `num_unique_holders` | Etherscan `tokentx` | ✅ Yes |
-| `num_unique_senders` | Etherscan `tokentx` | ✅ Yes |
-| `holder_concentration` | Computed from transfers | ✅ Yes |
-| `gini_coefficient` | Computed from transfers | ✅ Yes |
-| `deployer_tx_count` | Etherscan deployer wallet | ✅ Yes |
-| `avg_tx_value_eth` | Etherscan `txlist` | ✅ Yes |
-| `contract_age_days` | First tx timestamp | ✅ Yes |
-| `mint_flag` | Contract ABI (if verified) | N/A |
-| `pause_flag` | Contract ABI (if verified) | N/A |
-| `lp_lock_status` | **Not yet available** (needs TheGraph) | — |
-| `liquidity_removal_velocity` | **Not yet available** (needs DEX data) | — |
+| Feature | Description |
+|---|---|
+| `num_transfers` | ERC-20 transfers inside `[anchor_timestamp, cutoff]` |
+| `transfers_first_hour` | Transfers in the first 1h after launch anchor |
+| `early_transfer_ratio` | `transfers_first_hour / num_transfers` |
+| `num_unique_holders` | Wallets with positive net balance at cutoff |
+| `num_unique_senders` | Unique senders in active window |
+| `holder_concentration` | Top holder share from net balances |
+| `gini_coefficient` | Gini inequality of positive net balances |
+| `deployer_tx_count` | Deployer normal txs inside `[anchor, cutoff]` |
+| `deployer_pre_tx_count` | Deployer normal txs prior to `deployment_block` |
+| `deploy_to_launch_delay_hours` | Hours from contract deployment to launch anchor |
+| `is_contract_verified` | `1.0` if contract ABI is verified on Etherscan, else `0.0` |
+| `mint_flag` | `1`/`0` if verified ABI has mint function (`-1` if unverified) |
+| `pause_flag` | `1`/`0` if verified ABI has pause function (`-1` if unverified) |
+| `blacklist_flag` | `1`/`0` if verified ABI has blacklist/antibot/freeze (`-1` if unverified) |
+| `tax_modify_flag` | `1`/`0` if verified ABI has tax/fee setter (`-1` if unverified) |
+| `dex_pair_found` | `1.0` pair found, `0.0` none in window, `-1.0` pre-Uniswap V2 |
+| `lp_mint_count` | Uniswap V2 `Mint` event count in window |
+| `lp_burn_count` | Uniswap V2 `Burn` event count in window |
+| `net_liquidity_retained_ratio` | `max(0.0, 1.0 - liquidity_removed_ratio)` |
+| `liquidity_removed_ratio` | `removed_raw / added_raw` |
+| `liquidity_removal_velocity` | `liquidity_removed_ratio * 100 / early_hours` |
 
-Missing features are set to `-1` sentinel → replaced with `NaN` → LightGBM handles natively.
+Missing/unavailable features use `-1.0` sentinel → replaced with `NaN` → LightGBM handles natively.
 
 ---
 
@@ -200,58 +198,45 @@ Missing features are set to `-1` sentinel → replaced with `NaN` → LightGBM h
 
 ```
 rugpull_detection_backend/
-│
-├── backend/
-│   ├── main.py                      ← FastAPI app
-│   ├── config.py                    ← Central configuration
-│   ├── run_pipeline.py              ← One-shot: build data + train + test
-│   ├── requirements.txt
-│   ├── .env.example                 ← Copy to .env and add API key
-│   │
-│   ├── data/
-│   │   ├── etherscan.py             ← Etherscan API wrapper
-│   │   └── mock_data.py             ← Mock data (DEMO ONLY)
-│   │
-│   ├── features/
-│   │   └── feature_extractor.py    ← Feature extraction + early-detection window
-│   │
-│   ├── training/
-│   │   ├── build_training_data.py  ← Build labelled training CSV
-│   │   └── train_lightgbm.py       ← Train + evaluate + save model
-│   │
-│   ├── prediction/
-│   │   └── predictor.py            ← Inference pipeline
-│   │
-│   └── models/
-│       ├── lightgbm_model.pkl      ← (created after training)
-│       └── feature_schema.json     ← (created after training)
-│
+├── README.md
+├── CHANGES_LOG.txt
 ├── data/
-│   └── rugpull_full_dataset_new.csv  ← 2,391 known rug-pull addresses
-│
-└── dataset/
-    └── training_features.csv       ← (created by build_training_data.py)
+│   ├── rugpull_full_dataset_new.csv   <- 2,391 known rug-pull addresses
+│   └── legitimate_tokens.csv          <- (created by collect_legit_tokens.py)
+├── dataset/
+│   └── training_features.csv          <- (created by build_training_data.py)
+└── backend/
+    ├── main.py                        <- FastAPI app (run via uvicorn main:app)
+    ├── config.py                      <- Central configuration
+    ├── run_pipeline.py                <- One-shot: collect + build + train + test
+    ├── requirements.txt
+    ├── .env.example
+    ├── data/
+    │   ├── etherscan.py               <- Etherscan V2 API wrapper
+    │   ├── dex_features.py            <- Uniswap V2 pair/Mint/Burn collector
+    │   ├── token_collector.py         <- Shared launch-anchored observation pipeline
+    │   └── mock_data.py               <- Synthetic data (DEMO ONLY)
+    ├── features/
+    │   ├── feature_extractor.py       <- 21-feature extraction & balance reconstruction
+    │   └── lp_lock_features.py        <- LP lock percentage helper
+    ├── training/
+    │   ├── collect_legit_tokens.py    <- Collects non-rug-pull ETH tokens
+    │   ├── build_training_data.py     <- Resumable dataset builder
+    │   └── train_lightgbm.py          <- 5-Fold CV + F1 threshold tuning + save model
+    ├── prediction/
+    │   └── predictor.py               <- Inference pipeline
+    ├── models/
+    │   ├── lightgbm_model.pkl
+    │   └── feature_schema.json
+    ├── static/                        <- Frontend UI
+    └── tests/
+        └── test_launch_anchor_and_features.py
 ```
 
 ---
 
-## Data Mode
+## Running Unit Tests
 
-The system clearly distinguishes real from synthetic data:
-
-| Condition | `data_mode` field | Note |
-|---|---|---|
-| `ETHERSCAN_API_KEY` is set | `REAL_BLOCKCHAIN` | Real on-chain data |
-| No API key | `MOCK` | Synthetic demo data |
-
-All API responses include the `data_mode` field. When in MOCK mode, a warning `note` is included in the response.
-
----
-
-## Stage 2 — Future (GraphSAGE)
-
-The architecture is designed to be extended:
-- `prediction/predictor.py` returns the LightGBM probability
-- A GraphSAGE module will return a graph embedding
-- A fusion classifier will combine both
-- `main.py` has placeholder `/architecture` endpoint describing Stage 2/3
+```bash
+python3 -m unittest discover -s backend/tests -v
+```

@@ -25,14 +25,24 @@ from typing import Optional
 
 FEATURE_COLUMNS: list[str] = [
     "num_transfers",
+    "transfers_first_hour",
+    "early_transfer_ratio",
     "num_unique_holders",
     "num_unique_senders",
     "holder_concentration",
     "gini_coefficient",
     "deployer_tx_count",
+    "deployer_pre_tx_count",
+    "deploy_to_launch_delay_hours",
+    "is_contract_verified",
     "mint_flag",
     "pause_flag",
+    "blacklist_flag",
+    "tax_modify_flag",
     "dex_pair_found",
+    "lp_mint_count",
+    "lp_burn_count",
+    "net_liquidity_retained_ratio",
     "liquidity_removed_ratio",
     "liquidity_removal_velocity",
 ]
@@ -211,6 +221,9 @@ def calculate_liquidity_features(dex_metrics: Optional[dict]) -> dict:
     """Normalize DEX feature values while preserving unavailable sentinels."""
     result = {
         "dex_pair_found": MISSING_SENTINEL,
+        "lp_mint_count": MISSING_SENTINEL,
+        "lp_burn_count": MISSING_SENTINEL,
+        "net_liquidity_retained_ratio": MISSING_SENTINEL,
         "liquidity_removed_ratio": MISSING_SENTINEL,
         "liquidity_removal_velocity": MISSING_SENTINEL,
     }
@@ -221,7 +234,17 @@ def calculate_liquidity_features(dex_metrics: Optional[dict]) -> dict:
     if pair_found in (0.0, 1.0):
         result["dex_pair_found"] = pair_found
 
-    for key in ("liquidity_removed_ratio", "liquidity_removal_velocity"):
+    if pair_found == 1.0:
+        for count_key in ("lp_mint_count", "lp_burn_count"):
+            val = _safe_float(dex_metrics.get(count_key))
+            if val is not None and val >= 0:
+                result[count_key] = val
+
+    for key in (
+        "net_liquidity_retained_ratio",
+        "liquidity_removed_ratio",
+        "liquidity_removal_velocity",
+    ):
         value = _safe_float(dex_metrics.get(key))
         if value is not None and value >= 0:
             result[key] = value
@@ -239,15 +262,21 @@ def extract_features_from_etherscan(
     early_hours: float = EARLY_HOURS_DEFAULT,
     deployment_timestamp: Optional[int] = None,
     analysis_timestamp: Optional[int] = None,
+    anchor_timestamp: Optional[int] = None,
+    anchor_type: str = "deployment",
+    deployer_pre_tx_count: Optional[int] = None,
     lp_lock_records: Optional[list[dict]] = None,
     total_lp_supply: Optional[int] = None,
     dex_metrics: Optional[dict] = None,
 ) -> dict:
     """
-    Extract model features for the same first-N-hours window in training and
-    inference. deployment_timestamp must be obtained from the creation tx's
-    containing block. analysis_timestamp should be the actual cutoff block
-    timestamp returned by Etherscan.
+    Extract model features for the same first-N-hours active-launch window in
+    training and inference.
+
+    Balances are reconstructed from deployment_timestamp through effective_cutoff
+    so pre-LP token mints to the deployer do not cause false negative balances.
+    Activity and DEX velocity metrics are measured inside [anchor_timestamp,
+    effective_cutoff], where anchor_timestamp is ideally the first DEX Mint.
     """
     if not _valid_address(token_address):
         raise ValueError(f"Invalid Ethereum contract address: {token_address}")
@@ -260,32 +289,56 @@ def extract_features_from_etherscan(
     if deployment_timestamp is None:
         raise ValueError("Invalid deployment timestamp")
 
-    intended_cutoff = deployment_timestamp + int(early_hours * 3600)
+    if anchor_timestamp is None:
+        anchor_timestamp = deployment_timestamp
+    anchor_timestamp = _safe_timestamp(anchor_timestamp)
+    if anchor_timestamp is None or anchor_timestamp < deployment_timestamp:
+        raise ValueError("Invalid anchor timestamp")
+
+    intended_cutoff = anchor_timestamp + int(early_hours * 3600)
     if analysis_timestamp is None:
         analysis_timestamp = intended_cutoff
     analysis_timestamp = _safe_timestamp(analysis_timestamp)
-    if analysis_timestamp is None or analysis_timestamp < deployment_timestamp:
+    if analysis_timestamp is None or analysis_timestamp < anchor_timestamp:
         raise ValueError("Invalid analysis timestamp")
 
     effective_cutoff = min(intended_cutoff, analysis_timestamp)
+    first_hour_cutoff = min(effective_cutoff, anchor_timestamp + 3600)
 
-    def in_window(tx: dict) -> bool:
+    def in_balance_span(tx: dict) -> bool:
         ts = _safe_timestamp(tx.get("timeStamp"))
         return ts is not None and deployment_timestamp <= ts <= effective_cutoff
 
-    early_transfers = [
+    def in_active_window(tx: dict) -> bool:
+        ts = _safe_timestamp(tx.get("timeStamp"))
+        return ts is not None and anchor_timestamp <= ts <= effective_cutoff
+
+    balance_transfers = [
         tx for tx in (token_transfers or [])
-        if isinstance(tx, dict) and in_window(tx)
+        if isinstance(tx, dict) and in_balance_span(tx)
     ]
     balances = reconstruct_net_token_balances(
-        early_transfers,
+        balance_transfers,
         deployment_timestamp,
         effective_cutoff,
     )
 
+    active_transfers = _deduplicate_transfers([
+        tx for tx in balance_transfers if in_active_window(tx)
+    ])
+    active_senders = {
+        _normalise_address(tx.get("from"))
+        for tx in active_transfers
+        if _normalise_address(tx.get("from")) not in ("", ZERO_ADDRESS)
+    }
+    first_hour_transfers = [
+        tx for tx in active_transfers
+        if (_safe_timestamp(tx.get("timeStamp")) or 0) <= first_hour_cutoff
+    ]
+
     early_deployer_txs = [
         tx for tx in (deployer_transactions or [])
-        if isinstance(tx, dict) and in_window(tx)
+        if isinstance(tx, dict) and in_active_window(tx)
     ]
 
     features = {column: MISSING_SENTINEL for column in FEATURE_COLUMNS}
@@ -294,8 +347,10 @@ def extract_features_from_etherscan(
         "data_mode": "REAL_BLOCKCHAIN",
         "early_hours": float(early_hours),
         "observation_hours_actual": round(
-            (effective_cutoff - deployment_timestamp) / 3600.0, 4
+            (effective_cutoff - anchor_timestamp) / 3600.0, 4
         ),
+        "anchor_type": anchor_type,
+        "anchor_timestamp": anchor_timestamp,
         "holder_balance_status": balances["holder_balance_status"],
         "holder_balance_negative_wallets": balances["holder_balance_negative_wallets"],
         "malformed_transfer_events": balances["malformed_transfer_events"],
@@ -303,15 +358,27 @@ def extract_features_from_etherscan(
         "deployment_timestamp": deployment_timestamp,
     })
 
-    features["num_transfers"] = float(balances["num_transfers"])
+    num_active = len(active_transfers)
+    num_first_hour = len(first_hour_transfers)
+    features["num_transfers"] = float(num_active)
+    features["transfers_first_hour"] = float(num_first_hour)
+    features["early_transfer_ratio"] = (
+        round(num_first_hour / num_active, 6) if num_active > 0 else 0.0
+    )
     features["num_unique_holders"] = float(balances["num_unique_holders"])
-    features["num_unique_senders"] = float(balances["num_unique_senders"])
+    features["num_unique_senders"] = float(len(active_senders))
     features["holder_concentration"] = float(balances["holder_concentration"])
     features["gini_coefficient"] = float(balances["gini_coefficient"])
     features["deployer_tx_count"] = float(len(early_deployer_txs))
+    if deployer_pre_tx_count is not None and deployer_pre_tx_count >= 0:
+        features["deployer_pre_tx_count"] = float(deployer_pre_tx_count)
+    features["deploy_to_launch_delay_hours"] = round(
+        max(0.0, (anchor_timestamp - deployment_timestamp) / 3600.0), 4
+    )
 
-    # An unavailable ABI is not interpreted as "no mint/pause function".
-    if isinstance(contract_abi, list):
+    verified = isinstance(contract_abi, list)
+    features["is_contract_verified"] = 1.0 if verified else 0.0
+    if verified:
         function_names = {
             str(item.get("name", "")).lower()
             for item in contract_abi
@@ -321,6 +388,28 @@ def extract_features_from_etherscan(
         }
         features["mint_flag"] = float(any("mint" in name for name in function_names))
         features["pause_flag"] = float(any("pause" in name for name in function_names))
+        features["blacklist_flag"] = float(
+            any(
+                kw in name
+                for name in function_names
+                for kw in ("blacklist", "blocklist", "antibot", "setbot", "freeze")
+            )
+        )
+        features["tax_modify_flag"] = float(
+            any(
+                kw in name
+                for name in function_names
+                for kw in (
+                    "setfee",
+                    "settax",
+                    "updatetax",
+                    "updatefee",
+                    "changetax",
+                    "marketingfee",
+                    "liquidityfee",
+                )
+            )
+        )
 
     features.update(calculate_liquidity_features(dex_metrics))
 

@@ -87,9 +87,9 @@ async def startup_event():
     try:
         _predictor = get_predictor()
         print("[startup] LightGBM model loaded successfully.")
-    except FileNotFoundError as exc:
-        print(f"[startup] WARNING: Model not yet trained — {exc}")
-        print("[startup] Run: python -m training.train_lightgbm")
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"[startup] WARNING: Model not ready — {exc}")
+        print("[startup] Run: python run_pipeline.py --collect-legit")
         _predictor = None
 
 
