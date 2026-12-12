@@ -1,28 +1,48 @@
 {
   "feature_columns": [
     "num_transfers",
+    "transfers_first_hour",
+    "early_transfer_ratio",
     "num_unique_holders",
     "num_unique_senders",
     "holder_concentration",
     "gini_coefficient",
     "deployer_tx_count",
+    "deployer_pre_tx_count",
+    "deploy_to_launch_delay_hours",
+    "is_contract_verified",
     "mint_flag",
     "pause_flag",
+    "blacklist_flag",
+    "tax_modify_flag",
     "dex_pair_found",
+    "lp_mint_count",
+    "lp_burn_count",
+    "net_liquidity_retained_ratio",
     "liquidity_removed_ratio",
     "liquidity_removal_velocity"
   ],
-  "n_features": 11,
+  "n_features": 21,
   "missing_sentinel": -1.0,
   "nan_replacement": null,
-  "trained_on_rows": 64,
+  "trained_on_rows": 1400,
+  "test_rows": 351,
+  "split_mode": "stratified",
+  "optimal_threshold": 0.4702,
   "label_0": "legitimate token",
   "label_1": "rug pull",
+  "cv_metrics": {
+    "accuracy": 0.9814,
+    "precision": 0.9871,
+    "recall": 0.9795,
+    "f1": 0.9833,
+    "pr_auc": 0.9971
+  },
   "metrics": {
-    "accuracy": 0.6875,
-    "precision": 0.8889,
-    "recall": 0.6667,
-    "f1": 0.7619,
-    "pr_auc": 0.8633
+    "accuracy": 0.963,
+    "precision": 0.9692,
+    "recall": 0.9643,
+    "f1": 0.9668,
+    "pr_auc": 0.9958
   }
 }
